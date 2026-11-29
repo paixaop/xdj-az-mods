@@ -1034,6 +1034,62 @@ typedef struct az_playlist_move_result_v1 {
     uint32_t outcome, device_library;
 } az_playlist_move_result_v1;
 
+#define AZ_PLAYLIST_COPY_LIMIT 20000u
+#define AZ_PLAYLIST_COPY_NAME_MAX 256u
+typedef struct az_playlist_copy_v1 {
+    uint32_t size, version, stick, playlist_id;
+    uint32_t folder_id, folder_parent, count;
+    uint64_t source_generation, library_id, revision;
+    const uint32_t *positions;    /* full permutation of one-based source positions */
+    char folder_name[AZ_PLAYLIST_COPY_NAME_MAX];
+} az_playlist_copy_v1;
+
+enum { AZ_PLAYLIST_NOT_CREATED, AZ_PLAYLIST_CREATED, AZ_PLAYLIST_CREATE_UNCERTAIN };
+typedef struct az_playlist_copy_result_v1 {
+    uint32_t size, version;
+    int32_t status;
+    uint32_t outcome, device_library, playlist_id;
+    char name[AZ_PLAYLIST_COPY_NAME_MAX];
+} az_playlist_copy_result_v1;
+
+#define AZ_PLAYLIST_EDIT_NAME_MAX 96u
+typedef struct az_playlist_node_v1 {
+    uint32_t id, parent, position, attribute; /* 0 playlist, 1 folder */
+    char name[AZ_PLAYLIST_COPY_NAME_MAX];
+} az_playlist_node_v1;
+
+enum az_playlist_edit_kind {
+    AZ_PLAYLIST_EDIT_NEW_PLAYLIST = 1,
+    AZ_PLAYLIST_EDIT_NEW_FOLDER,
+    AZ_PLAYLIST_EDIT_RENAME,
+    AZ_PLAYLIST_EDIT_DELETE,
+    AZ_PLAYLIST_EDIT_REPARENT,
+    AZ_PLAYLIST_EDIT_MOVE_NODE,
+    AZ_PLAYLIST_EDIT_ADD_TRACK,
+    AZ_PLAYLIST_EDIT_REMOVE_TRACK,
+    AZ_PLAYLIST_EDIT_REORDER,
+    AZ_PLAYLIST_EDIT_COPY,
+    AZ_PLAYLIST_EDIT_UNDO
+};
+#define AZ_PLAYLIST_EDIT_RECURSIVE 1u /* permit deleting a nonempty folder */
+
+typedef struct az_playlist_edit_v1 {
+    uint32_t size, version, kind, stick;
+    uint32_t playlist_id, parent_id, flags, position;
+    uint32_t track_id, count, destination_stick, destination_folder;
+    uint64_t source_generation, library_id, revision, entry_id;
+    uint64_t destination_generation, destination_library_id, destination_revision;
+    const uint32_t *positions; /* REORDER: full permutation of one-based track positions */
+    char name[AZ_PLAYLIST_EDIT_NAME_MAX]; /* NEW and RENAME */
+} az_playlist_edit_v1;
+
+enum { AZ_PLAYLIST_EDIT_UNCHANGED, AZ_PLAYLIST_EDIT_APPLIED, AZ_PLAYLIST_EDIT_UNCERTAIN };
+typedef struct az_playlist_edit_result_v1 {
+    uint32_t size, version;
+    int32_t status;
+    uint32_t outcome, device_library, playlist_id;
+} az_playlist_edit_result_v1;
+
 typedef struct az_library_v1 {
     uint32_t abi, size;
     int  (*lib_playlists)(const char *id, int stick,
@@ -1084,6 +1140,23 @@ typedef struct az_library_v1 {
                           uint32_t capacity, az_playlist_order_v1 *out);
     int (*playlist_move)(const char *id, const az_playlist_move_v1 *request, uint64_t *receipt);
     int (*playlist_move_status)(const char *id, uint64_t receipt, az_playlist_move_result_v1 *out);
+    /* Optional. Worker submission copies the request and positions before returning.
+     * Creates <source> (Set), with a numbered suffix on conflict, in a folder on
+     * the same USB. Requires Playlist Editing. AZ_PENDING returns an owner-scoped
+     * receipt. Poll before retrying, including after a timeout. A later accepted
+     * playlist edit replaces the terminal result. Device Library status is separate
+     * from the committed OneLibrary outcome. */
+    int (*playlist_copy)(const char *id, const az_playlist_copy_v1 *request, uint64_t *receipt);
+    int (*playlist_copy_status)(const char *id, uint64_t receipt, az_playlist_copy_result_v1 *out);
+    /* Optional, worker only. Parent 0 is the USB root. Pages are in USB order.
+     * The revision includes the parent identity and the whole child order. */
+    int (*playlist_children)(const char *id, int stick, uint32_t parent_id, uint32_t offset,
+                             az_playlist_node_v1 *nodes, uint32_t capacity, az_playlist_order_v1 *out);
+    /* Worker submission copies the request. Use playlist_order for track edits
+     * and playlist_children for tree edits; see docs/API.md for each operation.
+     * Wait for the owner-scoped receipt before retrying. */
+    int (*playlist_edit)(const char *id, const az_playlist_edit_v1 *request, uint64_t *receipt);
+    int (*playlist_edit_status)(const char *id, uint64_t receipt, az_playlist_edit_result_v1 *out);
 } az_library_v1;
 #define AZ_LIB_HAS(service, field) \
     ((service) && (service)->abi == AZ_LIBRARY_ABI && \

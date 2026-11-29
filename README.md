@@ -322,12 +322,14 @@ Playlist Editing, and those edits are written the way rekordbox expects.
 
 ## Community Mods
 
-Mods made by other developers, installed from the deck: open **Mod Menu > Community
-Mods**, browse the Mod Index or add a repository by its address, and install.
-The AZ-MODS desktop app has a Community Mods tab that does the same from your computer.
+Open **Mod Menu > Community Mods** to browse the Mod Index and manage mods. This fork's
+core loads API 2 mods. The repository installer in `az-community` accepts only API 1
+packages. To test a fork mod, [copy the build to your USB and approve it on the deck](https://github.com/paixaop/az-mods-sdk/blob/main/docs/04-testing.md#by-copying-it-to-the-usb).
+See [The manifest check](docs/COMMUNITY-MODS-INTERNALS.md#the-manifest-check) for the
+installer and runtime checks.
 
-- **Make one:** the [AZ-MODS SDK](https://github.com/Kyle-Hosman/az-mods-sdk) has a
-  working template mod, the developer guide and the rules every mod must follow.
+- **Make one:** the [AZ-MODS SDK](https://github.com/paixaop/az-mods-sdk) has a
+  working template, public API reference and developer guide for this core.
 - **Get listed:** host your mod in your own GitHub repository, then open a pull request
   on [az-mods-index](https://github.com/Kyle-Hosman/az-mods-index) to add it to the
   Mod Index.
@@ -347,8 +349,8 @@ The AZ-MODS desktop app has a Community Mods tab that does the same from your co
 
 ## Source code
 
-The source of the mods is in this repository (GPL-3.0-only), so you can read exactly
-what runs on your deck and rebuild it byte for byte.
+The source of this AZ-MODS fork is in this repository (GPL-3.0-only). To reproduce a
+release byte for byte, build the source commit named in its release manifest.
 
 | Path | What |
 |:--|:--|
@@ -392,7 +394,7 @@ AZ-MODS is open source (GPL-3.0). Everything for building, testing and sharing m
 |---|---|
 | This repository | The source of the official mods, the deck scripts, and the build and verify tools |
 | [xdj-az-emu](https://github.com/Kyle-Hosman/xdj-az-emu) | The XDJ-AZ emulator, for running and testing mods on a Mac or PC |
-| [az-mods-sdk](https://github.com/Kyle-Hosman/az-mods-sdk) | The SDK: headers, documentation and a template for writing your own mod |
+| [az-mods-sdk](https://github.com/paixaop/az-mods-sdk) | The public header, API reference and mod template for this core |
 | [az-mods-examples](https://github.com/Kyle-Hosman/az-mods-examples) | Complete example mods to read and start from |
 | [az-mods-index](https://github.com/Kyle-Hosman/az-mods-index) | The Mod Index: the list of community mods the deck and the app show |
 
@@ -410,7 +412,7 @@ text is in [`LICENSE`](LICENSE); the few third-party parts and their licenses ar
 in [`NOTICE`](NOTICE).
 
 Community mods run inside the AZ-MODS core, so they are GPL-3.0 as well; the
-[AZ-MODS SDK](https://github.com/Kyle-Hosman/az-mods-sdk) has the details.
+[AZ-MODS SDK](https://github.com/paixaop/az-mods-sdk) has the details.
 
 The GPL-3.0 covers the code, not the AZ-MODS name or logo. Neither may be used to sell
 or promote a paid product, service or installation, or to suggest that AZ-MODS endorses

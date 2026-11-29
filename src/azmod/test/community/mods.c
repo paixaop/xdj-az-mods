@@ -24,7 +24,7 @@ __attribute__((constructor)) static void ctor_crash(void) {
 #include <fcntl.h>
 #include <unistd.h>
 __attribute__((constructor)) static void ctor_mark(void) {
-    int fd = open("/tmp/cmtest/ran-" MOD_ID, O_WRONLY | O_CREAT, 0644);
+    int fd = open(CM_FIXTURE_ROOT "/ran-" MOD_ID, O_WRONLY | O_CREAT, 0644);
     if (fd >= 0) close(fd);
 }
 #endif
@@ -113,6 +113,7 @@ static void *logger(void *a) {
 static int live_alive;
 /* the harness's counters (it exports them; a mod exports nothing but its entry) */
 extern int az_live_probe[4] __attribute__((weak));
+extern void az_live_frame_checkpoint(void) __attribute__((weak));
 static int live_dummy[4];
 #define LP (az_live_probe ? az_live_probe : live_dummy)
 #define az_test_inits (LP[0])
@@ -282,7 +283,8 @@ static void tick(void) {
     if (kept_d) C->draw_header(kept_d, "stale");                    /* refused: the paint is over */
 #endif
 #ifdef MOD_HAMMER
-    C->cfg_set(MOD_ID, "every_tick", ticks);                     /* a value that changes non-stop */
+    if (ticks <= 2300)
+        C->cfg_set(MOD_ID, "every_tick", ticks);                 /* rapid updates followed by a quiet spell */
 #endif
 #ifdef MOD_LATE
     if (ticks == 5) {                         /* init() is over: both are init-only services */
@@ -352,8 +354,8 @@ static int frame(int bus, unsigned char *f, int len) {
     (void) len;
 #ifdef MOD_LIVE
     live_check_in();
-    struct timespec ts = {0, 5000000}; /* a 5 ms call: a live stop that does not wait for it overlaps it */
-    nanosleep(&ts, NULL);
+    if (az_live_frame_checkpoint)
+        az_live_frame_checkpoint();
     live_check_out();
 #endif
     f[0] = 42;

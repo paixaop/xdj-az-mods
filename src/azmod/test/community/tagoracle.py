@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Independent check of community.c's firmware tag: FNV-1a 64 over the ELF file's own PT_LOAD PF_X
-# segments. Run on the host after run.sh:  python3 tagoracle.py .harness.bin  (must equal "harness tag").
+# segments. Run on the host with the harness retained using CM_HARNESS_OUT.
 import struct,sys
 b=open(sys.argv[1],"rb").read(); phoff=struct.unpack_from("<Q",b,0x20)[0]; n=struct.unpack_from("<H",b,0x38)[0]
 h=1469598103934665603

@@ -11,6 +11,8 @@
 #include <string.h>
 #include "check.h"
 #include "sdk_surface_logic.h"
+#define FAULT_WITNESS_MARKER "CONTROL FAULT: SDK blend bounds at the integer limits"
+#include "fault_witness.h"
 
 static void paint(az_draw *d, az_rect a, void *u) { (void) d, (void) a, (void) u; }
 
@@ -182,9 +184,11 @@ int main(void) {
      * 32-bit clip wraps the same way on every compiler) */
     for (int i = 0; i < 12; i++)
         fb[i] = 0x00204060u;
+    fault_witness_arm();
     long ovf = sdk_blend_image((uint8_t *) fb, 4, 3, 16, 0, INT_MAX - 1, img, 2, 2) +
                sdk_blend_image((uint8_t *) fb, 4, 3, 16, INT_MAX - 1, 0, img, 2, 2) +
                sdk_blend_image((uint8_t *) fb, 4, 3, 16, INT_MIN, INT_MIN, img, 2, 2);
+    fault_witness_disarm();
     int untouched = 1;
     for (int i = 0; i < 12; i++)
         untouched &= fb[i] == 0x00204060u;

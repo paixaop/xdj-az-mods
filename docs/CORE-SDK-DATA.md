@@ -1,6 +1,6 @@
 # Core stored track data
 
-The SDK [track data guide](https://github.com/Kyle-Hosman/az-mods-sdk/blob/main/docs/13-track-data.md)
+The SDK [track data guide](https://github.com/paixaop/az-mods-sdk/blob/main/docs/13-track-data.md)
 defines the public service. Core stores immutable USB library snapshots and
 bounded waveform windows in a shared worker. Native load observations are
 handled by the [status service](CORE-SDK-DECK-STATUS.md). A native cue

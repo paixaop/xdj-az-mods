@@ -8,9 +8,10 @@ SDK boundary. It accepts copied requests, exposes completion/cancellation and
 copies results into caller-owned arrays. Producer leases and raw/typed public
 commit functions have been removed. Core and SDK headers must match.
 
-The SDK guide `docs/18-track-analysis.md` documents version checks, execution
-settings and request limits. [ANALYSIS.md](ANALYSIS.md) describes the retained
-engine, controls, build and private model provisioning.
+For version checks, execution settings and request limits, see the
+[SDK track analysis guide](https://github.com/paixaop/az-mods-sdk/blob/main/docs/18-track-analysis.md).
+For the built-in engine, controls, build and private model provisioning, see
+[ANALYSIS.md](ANALYSIS.md).
 
 ## Source and clock qualification
 

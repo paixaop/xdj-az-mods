@@ -7,6 +7,8 @@
 #include <string.h>
 #include "check.h"
 #include "menu.h"
+#define FAULT_WITNESS_MARKER "CONTROL FAULT: draw bounds at the integer limits"
+#include "fault_witness.h"
 
 #define W 64
 #define H 48
@@ -55,6 +57,7 @@ int main(void) {
         {"y = INT_MIN, h = INT_MAX", 10, INT_MIN, 5, INT_MAX},
         {"negative w", 10, 10, -100, 5},
     };
+    fault_witness_arm();
     for (size_t k = 0; k < sizeof cases / sizeof cases[0]; k++) {
         reset();
         azcm_fill_rect(&d, cases[k].x, cases[k].y, cases[k].w, cases[k].h, 0xFFFFFF);
@@ -74,6 +77,7 @@ int main(void) {
             azcm_draw_text(&d, cases[k].x, cases[k].y, longs, pxs[q], 0xFFFFFF);
             bad += !guards_clean();
         }
+    fault_witness_disarm();
     CHECK("draw_text at the int limits, any px, a 20 KB string: nothing outside the buffer", bad == 0);
     reset();
     azcm_draw_text(&d, 2, 2, "Hi", 12, 0xFFFFFF);

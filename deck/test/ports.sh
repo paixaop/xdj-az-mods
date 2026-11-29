@@ -30,8 +30,35 @@ chk() { if eval "$2"; then echo "PASS $1"; else echo "FAIL $1"; fi; }
 # mk <name> : fresh FAT image /img.<name>; populate with remaining shell cmd run in /m
 mk() { rm -f /img."$1"; dd if=/dev/zero of=/img."$1" bs=1M count=16 2>/dev/null; mkfs.vfat /img."$1" >/dev/null; mkdir -p /m; mount /img."$1" /m; ( cd /m || exit 1; eval "$2" ); umount /m; }
 # plug <name> <sdX> <bus> : loop + /dev/sdX1 + ro stock mount at /media/usb/sdX1
-plug() { lo=$(losetup -f); losetup "$lo" /img."$1"; IFS=: read -r _maj _min < /sys/block/"${lo#/dev/}"/dev; mknod /dev/"${2}"1 b "$_maj" "$_min"; echo "$2 $3" >> /tmp/ports; mkdir -p /media/usb/"${2}"1; mount -o ro /dev/"${2}"1 /media/usb/"${2}"1; eval "LO_$2=$lo"; }
-unplugall() { awk '$2 ~ /^\/media\/usb\// {print $2}' /proc/mounts | while IFS= read -r m; do umount "$m"; done; rm -f /dev/sd??; for l in $(losetup -a | cut -d: -f1); do losetup -d "$l"; done; : > /tmp/ports; }
+LO_sda=''
+LO_sdb=''
+fixture_error() { printf 'FAIL fixture: %s\n' "$*" >&2; exit 1; }
+plug() {
+    lo=$(losetup -f) && losetup "$lo" /img."$1" || fixture_error "attach /img.$1"
+    case "$2" in sda) LO_sda=$lo ;; sdb) LO_sdb=$lo ;; esac
+    device=/dev/"${2}"1
+    mountpoint=/media/usb/"${2}"1
+    IFS=: read -r _maj _min < /sys/block/"${lo#/dev/}"/dev &&
+        mknod "$device" b "$_maj" "$_min" &&
+        mkdir -p "$mountpoint" && mount -o ro "$device" "$mountpoint" &&
+        printf '%s %s\n' "$2" "$3" >> /tmp/ports || fixture_error "mount $device"
+}
+unplug() {
+    [ -n "$2" ] || return 0
+    mountpoint=/media/usb/"$1"1
+    if grep -q " $mountpoint " /proc/mounts; then
+        umount "$mountpoint" || return 1
+    fi
+    rm -f /dev/"$1"1 && losetup -d "$2"
+}
+unplugall() {
+    release_failed=''
+    unplug sda "$LO_sda" && LO_sda= || release_failed=' sda'
+    unplug sdb "$LO_sdb" && LO_sdb= || release_failed="$release_failed sdb"
+    [ -z "$release_failed" ] || fixture_error "release fixture block devices:$release_failed"
+    : > /tmp/ports || fixture_error 'clear fixture USB ports'
+}
+trap unplugall EXIT
 h() { md5sum /img."$1" | cut -d' ' -f1; }
 # The cases before 4k test the gate with a key this deck has already approved (rev8): reset seeds
 # settings/az-ssh-approved with the test key. 4k on test the approval itself (fresh_deck).
@@ -40,6 +67,13 @@ reset() { unplugall; rm -rf /run/az-usbload.env /home/root /root/.ssh /tmp/az_au
 fresh_deck() { rm -f /home/root/settings/az-ssh-approved; rm -rf /home/root/settings/az-dropbear; }
 run() { devflag; /usr/sbin/az-usbload; /usr/sbin/az-sshgate; }
 logs() { grep -hE "using USB|ignored|no USB|no stock|UNKNOWN|USB1 has no|copied key|no MODS/azmod|preload" /tmp/az-usbload.log /tmp/az-sshgate.log | sed 's/^/    /'; }
+window_starts_after_dropbear() {
+    awk '
+        $0 == "systemctl restart az-dropbear.service" { dropbear = NR; starts++ }
+        $0 == "systemctl --no-block restart az-sshwindow.service" { window = NR; starts++ }
+        END { exit !(starts == 2 && dropbear && dropbear < window) }
+    ' "$1"
+}
 
 echo "== 1 no stick"; reset; run; logs
 chk "1 no p7" '[ ! -e $P7 ]'
@@ -92,7 +126,7 @@ U=/run/systemd/system/az-dropbear.service; W=/run/systemd/system/az-sshwindow.se
 chk "4f dropbear's own unit raises nothing (no chrt, no CPUScheduling)" '[ -f $U ] && ! grep -qiE "chrt|CPUScheduling" $U'
 chk "4f window unit: az-sshprio window 120, itself at RR 51" '[ -f $W ] && grep -q "ExecStart=/bin/sh /run/az-sshprio window 120" $W && grep -q "CPUSchedulingPolicy=rr" $W && grep -q "CPUSchedulingPriority=51" $W && grep -q "ExecStopPost=-/bin/sh /run/az-sshprio normal" $W'
 chk "4f EP147 drop-in starts the window before every EP147 start" '[ -f $DI ] && grep -q "^ExecStartPre=-/bin/systemctl --no-block restart az-sshwindow.service" $DI'
-chk "4f the boot gets one window too, after dropbear started" 'grep -n "restart az-dropbear.service\|no-block restart az-sshwindow.service" /tmp/systemctl.calls | tail -1 | grep -q az-sshwindow'
+chk "4f the boot gets one window too, after dropbear started" 'window_starts_after_dropbear /tmp/systemctl.calls'
 chk "4f az-sshprio copied to /run and is the stick's" 'cmp -s /run/az-sshprio /d/lib/az-sshprio'
 unplugall
 # 4g: SSH turned off on the same deck -> window unit, drop-in and helper removed (4f is the control)

@@ -17,10 +17,8 @@
 cd "$(dirname "$0")" || exit 1
 # PER-RUN staging dir, removed on exit. Two run.sh invocations sharing one staging dir
 # would let the second rm -rf it under the first one's running containers.
-# ONE RUN AT A TIME ON THIS HOST. Loop devices are host-global and ports.sh's
-# cleanup detaches ALL of them (`losetup -d` over `losetup -a`), so a second
-# suite yanks the first one's stick out from under it: "no USB stick after 10s"
-# in a healthy case.
+# ONE RUN AT A TIME ON THIS HOST. Loop devices are host-global and the suites
+# allocate them with separate find-free and attach calls.
 #
 # A host-wide lock, held for the WHOLE run (staging and every suite): a `docker ps`
 # check alone is a race, since two runs can both look before either has a container
@@ -112,12 +110,18 @@ for t in $SUITES; do
     # lint and clguard run on the host (lint starts its own pinned shellcheck container;
     # clguard tests the stripped loader's guard functions directly); the rest run inside
     # the alpine container
-    if [ "$t" = lint ]; then out=$(sh "$H/lint.sh" 2>&1)
-    elif [ "$t" = clguard ]; then out=$(sh "$H/clguard.sh" "$S/usr/sbin/az-usbload" 2>&1)
-    else out=$(MSYS_NO_PATHCONV=1 docker run --rm --privileged -e AZ_NOWATCH=1 -e AZ_BOOT_WINDOW=1000000000 -v "$H:/t:ro" -v "$H/stub:/stub:ro" -v "$S:/p:ro" -v "$D:/d:ro" -v "$H/..:/mk:ro" ${RFS:+-v "$RFS"} alpine:3.20 sh "/t/$t.sh" 2>&1); fi
-    echo "$out" | grep -E '^(==|PASS|FAIL|NO_DOSFSTOOLS)'
-    echo "$out" | grep -q '^PASS' || { echo "NO RESULTS from $t (instrument broken)"; rc=1; }
-    echo "$out" | grep -qE '^(FAIL|NO_DOSFSTOOLS)' && rc=1
+    status=0
+    if [ "$t" = lint ]; then out=$(sh "$H/lint.sh" 2>&1) || status=$?
+    elif [ "$t" = clguard ]; then out=$(sh "$H/clguard.sh" "$S/usr/sbin/az-usbload" 2>&1) || status=$?
+    else out=$(MSYS_NO_PATHCONV=1 docker run --rm --privileged -e AZ_NOWATCH=1 -e AZ_BOOT_WINDOW=1000000000 -v "$H:/t:ro" -v "$H/stub:/stub:ro" -v "$S:/p:ro" -v "$D:/d:ro" -v "$H/..:/mk:ro" ${RFS:+-v "$RFS"} alpine:3.20 sh "/t/$t.sh" 2>&1) || status=$?; fi
+    if [ "$status" -ne 0 ]; then
+        printf 'FAIL suite %s exited %s\n%s\n' "$t" "$status" "$out"
+        rc=1
+        continue
+    fi
+    printf '%s\n' "$out" | grep -E '^(==|PASS|FAIL|NO_DOSFSTOOLS)'
+    printf '%s\n' "$out" | grep -q '^PASS' || { echo "NO RESULTS from $t (instrument broken)"; rc=1; }
+    printf '%s\n' "$out" | grep -qE '^(FAIL|NO_DOSFSTOOLS)' && rc=1
 done
 echo "$EMUSRC"
 exit $rc

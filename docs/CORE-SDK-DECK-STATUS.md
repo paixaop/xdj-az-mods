@@ -4,7 +4,7 @@ The observation table publishes INITIAL, CHANGE and RESYNC images on the UI
 thread. Each topic exposes its own field validity, producer, revision and
 scope. A native load can supply status before a saved edition or library
 reference has been qualified. Use the
-[SDK subscription guide](https://github.com/Kyle-Hosman/az-mods-sdk/blob/main/docs/17-deck-status.md)
+[SDK subscription guide](https://github.com/paixaop/az-mods-sdk/blob/main/docs/17-deck-status.md)
 for the client contract.
 
 ## Field qualification

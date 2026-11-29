@@ -151,7 +151,7 @@ existing `azstem.so` ownership and cross-library discovery interface.
 | `playlist_editor.c` | Reorder, create, rename and delete playlists and folders in Browse; includes `pdb_stock.c` |
 | `playlist_actions.c` | Remove, add, paste, undo, folder delete and Tag List copy requests |
 | `library_db.c` | SQLite helpers over EP147's own connection; per-stick library server checks |
-| `library_edits.c` | On-stick library writes on the library thread: journal and undo, backups, cross-stick copy, SQL spool; includes `pdb_sync.c` |
+| `library_edits.c` | On-stick library writes on the library thread. It includes the copy worker, undo, spool apply and `pdb_sync.c` modules. See [Library editing](docs/LIBRARY-EDITING.md) |
 | `pdb_sync.c` | Keeps `export.pdb` consistent with `exportLibrary.db` after a cross-stick paste (libc only) |
 | `pdb_stock.c` | Schedules the same `export.pdb` re-sync after EP147's own playlist writes while Playlist Editing is on (libc only) |
 | `stem_marks.c` | Browse-list indicators for tracks that have stems |
@@ -173,14 +173,16 @@ existing `azstem.so` ownership and cross-library discovery interface.
 | `sdk_deck.c`, `sdk_ui.c`, `sdk_logic.h` | Community mod services, included by `azmod.c`: deck state and events (from azstem's `sdk_export.c`), banners, the confirm dialog (also the core's own questions), `post_ui` and mod threads; `sdk_logic.h` holds their decisions, free of EP147 so the host tests run them |
 | `sdk_surface.c`, `sdk_surface_logic.h` | Community mod services, included by `community.c`: which view EP147 shows, mod surfaces on the overlay, windows of programs a mod launched, pointer input, images and lines; the logic header is the part the host tests drive |
 | `sdk_rows.c` | Community mod services, included by `community.c`: rows a mod registers in the Mod Menu and read-only lookups of the official rows |
-| `sdk_proc.c`, `sdk_lib.c`, `sdk_audio.c`, `sdk_vslot.c` | Community mod services, included by `community.c`: other programs (launch, handoff, reload), the rekordbox library read-only, per-deck audio taps (the ALSA interposers) and vtable slot claims |
+| `sdk_proc.c`, `sdk_lib.c`, `sdk_audio.c`, `sdk_vslot.c` | `community.c` includes these services for program launch, handoff and reload, USB library enumeration, per-deck audio taps and vtable slot claims |
+| `sdk_playlist_*.c` | USB playlist and folder snapshots, request handoff and edits through the native library thread. See [Library editing](docs/LIBRARY-EDITING.md#how-sdk-edits-reach-the-writer) |
+| `sdk_source_browser.c`, `sdk_text_entry.c`, `text_entry_native.c` | Community sources in the deck's Browse UI and native keyboard dialogs. See [Core service ownership](#10-core-service-ownership) |
 | `ssh_approve.c`, `ssh_approve_logic.h` | Asks on the deck before a USB stick's SSH key is allowed; the boot hook holds every unknown key until then |
 | `ep_mem.h` | How azmod reads EP147's memory, and the fault-free read the crash reporter's frame walk uses |
 | `utf8_cut.h` | Cuts a string at a UTF-8 character boundary (included by `ep_mem.h`) |
 | `features.def` | The one declaration of every Mod Menu row: enum, settings key, label, parent, kind, flags, the legacy `azmod.cfg` slot and the help text (section 5, "Persistence") |
 | `azfeatures.h`, `azfeatures.c` | The row table built from `features.def` plus the rows mods register: values, parents, pins and the `azmod.cfg` slot mapping; pure logic, included by `menu.c` |
 | `azconf.h`, `azconf.c` | `azmod.conf`: reading and writing the settings file, the migration from 1.2.2's `azmod.cfg` and the copy kept for a rollback; its own translation unit |
-| `azmod-mod.h` | The community mod ABI (v2) and `AZ_CORE_VERSION`: the same file as `include/azmod-mod.h` in the [AZ-MODS SDK](https://github.com/Kyle-Hosman/az-mods-sdk) |
+| `azmod-mod.h` | The community mod ABI (v2) and `AZ_CORE_VERSION`. Keep this file identical to the [public SDK header](https://github.com/paixaop/az-mods-sdk/blob/main/include/azmod-mod.h) |
 | `onelibrary_key_emulator.c` | Emulator-only `sqlite3_*` interposers: plain pass-through unless `/home/root/settings/azmod-onelibrarykey.on` exists, a flag for the emulator image only (on a deck it would force a wrong key into EP147's database connections) |
 | `eyeicon.h`, `menu_icons.h`, `stemsmark.h`, `vsbar.h` | Embedded image data drawn by the modules above |
 | `icons/` | Source SVGs for the menu icons; licenses and credits in `SOURCES.txt`, the `LICENSE-*` files beside them and the top-level `NOTICE` |
@@ -393,7 +395,7 @@ The deck-side half is the fetcher `deck/stick/deck/lib/az-community`, which brow
 repositories, downloads, verifies and installs mods onto the USB; the loader applies the
 result. Details: [docs/COMMUNITY-MODS-INTERNALS.md](docs/COMMUNITY-MODS-INTERNALS.md). The
 mod-author documentation, a template mod and the publishing rules are in the
-[AZ-MODS SDK](https://github.com/Kyle-Hosman/az-mods-sdk).
+[AZ-MODS SDK](https://github.com/paixaop/az-mods-sdk).
 
 **Threads created by azstem.**
 
@@ -560,7 +562,7 @@ image, filling the firmware-derived templates, the build, and `verify.sh`.
 | Tests | Command |
 |---|---|
 | unit tests | `tests/run.sh`, from the repository root |
-| unit tests, all three passes (plain, ASan+UBSan, TSan) | `tests/run-linux.sh` |
+| unit and SDK integration tests, all three passes (plain, ASan+UBSan, TSan) | `tests/run-linux.sh` |
 | deck scripts | `deck/test/run.sh` ([deck/README.md](deck/README.md#tests)) |
 
 The two host tests under `src/azmod/test/` also run on their own:
@@ -582,7 +584,7 @@ The two host tests under `src/azmod/test/` also run on their own:
 
 The stability practices for mods (identity resolved rather than guessed,
 cached pointers validated at use, no blocking work on real-time and paint paths) are in the
-SDK's [Guidelines](https://github.com/Kyle-Hosman/az-mods-sdk/blob/main/docs/GUIDELINES.md),
+SDK's [Guidelines](https://github.com/paixaop/az-mods-sdk/blob/main/docs/GUIDELINES.md),
 and section 2 shows where this code applies them. Specific to this tree:
 
 - **Keep service symbols private.** Compile service state and policy into independent
@@ -595,9 +597,9 @@ and section 2 shows where this code applies them. Specific to this tree:
   native rendering, playback or host state.
 - **Never write a bare EP147 address.** Use the `EP_<1.30 address>` name from `ep147addr.h`.
   A missing entry makes the whole library inert on that build, which is the intended failure.
-  The tables are generated by a tool that is not included in this source; to propose a new
-  address, open an issue or pull request against the table with the evidence for its value on
-  every supported build ([docs/FIRMWARE-SUPPORT.md](docs/FIRMWARE-SUPPORT.md)).
+  Generate and check the tables with `tools/ep147-addrgen.py`. Submit the evidence for
+  each address on every supported build with the catalog change. See
+  [How the tables are produced](docs/FIRMWARE-SUPPORT.md#how-the-tables-are-produced).
 - **Install hooks from the constructor.** Add a hook to `install_static_hooks`
   (`mod_menu_overlay.c`) or the constructor's early list; after `azm_hooks_go_late` only the
   island path is accepted. Treat a declined hook as "feature off" and leave EP147's behavior
@@ -612,7 +614,13 @@ and section 2 shows where this code applies them. Specific to this tree:
   `features.def` (`tests/unit/keys_test.c --print`), and the unit tests fail when the two
   disagree. A new row has no legacy `azmod.cfg` slot (`cfg` -1); a retired slot stays
   as `AZ_RETIRED` and is never reused.
+## 10. Core service ownership
 
+The private analysis archive links into `azmod.so`. The existing core table exposes SDK
+services for observations, commands and analysis. Core authenticates each mod-owned
+request before handing it to the service. See the [SDK API reference](https://github.com/paixaop/az-mods-sdk/blob/main/docs/API.md)
+for the public entry points and the [core docs index](docs/README.md#sdk-services-inside-the-core)
+for the implementation guides.
 
 Beatport login state is private to `beatport_service.c`, linked once into
 `azmod.so`. It owns the options, credential worker, pending storage operation,
@@ -633,15 +641,6 @@ advances computation. Configuration application migrates the retired package's
 enable preference before resolving the built-in row, with an explicit core
 preference taking precedence.
 
-
-## 10. Core service ownership
-
-The shipped units remain `azmod.so`, `azstem.so`, and the handoff guard. The
-private analysis archive is linked into `azmod.so`; it is not a mod, a second
-process, or a third runtime library. ABI2 exposes focused observation, command,
-and analysis accessors from the existing core table. Each SDK entry authenticates
-its original external caller before entering the same service used internally.
-
 | Private production unit | State and responsibility | Native or host boundary |
 | --- | --- | --- |
 | `src/analysis/`, `analysis_runtime.c`, `analysis_owner.c` | One phrase/vocal engine, bounded worker budget, automatic and public requests, results, cancellation, monotonic deadlines and generation-qualified owners | `analysis_source.h` supplies copied inputs and publication outcomes; `analysis_native_adapter.h` supplies native operations and the host thread trampoline |
@@ -651,6 +650,9 @@ its original external caller before entering the same service used internally.
 | `sdk_status_store.c` | Stored status projection, queued reads, file witnesses and save outcomes | Shared storage worker and SQL binding; host descriptor registry remains the single registry used by all readers |
 | `sdk_status_native.c`, `sdk_status_gui.c` | Native receipt projection and GUI observation state | `sdk_status_native_host.c` synchronously captures the existing master receipt and BpmState registry, and supplies image checks and hook installation |
 | `sdk_command_engine.c`, `sdk_command_service.c`, `sdk_command_target.c` | Admission, coherent target assembly, completion/result lifetimes and delivery | Existing azstem native command provider and descriptor-driven UI dispatch |
+| `sdk_playlist_order.c`, `sdk_playlist_tree.c`, `sdk_playlist_move.c` | Revisioned playlist snapshots, mutations and receipts | Overlay/message-thread handoff to the shared editor slot, then writes on the owning USB library thread |
+| `sdk_source_browser.c`, `source_provider_runtime.c`, `source_provider_*.c` | Registered sources, Browse routing, copied search/load work, media leases and results | Deferred firmware objects stay on the message thread. Workers exchange copied requests and tickets |
+| `sdk_text_entry.c`, `text_entry_native.c` | Overlay dialog ownership and native text input | The message thread owns EP147's keyboard and passes copied text to the overlay dialog |
 | `beatport_service.c` | Login options, worker, native controller reference and attempts | `sdk_beatport.c` authenticates owners and implements the narrow host operations |
 | `azstem` native provider objects | Audio-side cache, load, loop, cue, Slip and source ownership | Existing qualified cross-library records and native hook/assembly boundaries |
 

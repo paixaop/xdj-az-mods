@@ -260,5 +260,6 @@ provisioning tools from its matching core release. After provisioning, remove
 the obsolete Track Analysis mod through the usual mod manager. Missing or corrupt assets produce a visible
 error when fresh extraction is requested. Valid saved maps remain available.
 
-See [the core service contract](CORE-SDK-TRACK-ANALYSIS.md) and the public SDK's
-`docs/18-track-analysis.md` for ownership, sources and publication outcomes.
+For source ownership and publication, see the [core analysis service](CORE-SDK-TRACK-ANALYSIS.md).
+For submitting requests and reading results from a mod, see the
+[SDK track analysis guide](https://github.com/paixaop/az-mods-sdk/blob/main/docs/18-track-analysis.md).

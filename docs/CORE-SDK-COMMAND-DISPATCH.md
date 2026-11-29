@@ -1,12 +1,11 @@
 # Portable SDK command dispatcher
 
-`src/azmod/sdk_command_engine.h` supplies bounded command policy and synthetic adapter
-tests. It contains no EP147 addresses, native pointer registry, hook, worker, or advertised
-native capability. The transient loop adapter in `sdk_command_service.c` and `sdk_exit.c`
-connects this engine to the native loop mailbox. Cue operations use the same public
-queue and the native cue control/actor, collection and persistence adapters. Run the [SDK integration tests](CORE-SDK-AUTOMATION.md) to qualify behavior.
-The [native command guide](CORE-SDK-NATIVE-COMMANDS.md) describes the native
-providers and their side effects.
+`src/azmod/sdk_command_engine.c` owns bounded command policy and lifetime state. Host
+fixtures drive it through the adapter interface in `sdk_command_engine.h`.
+`src/azmod/sdk_command_service.c` binds the engine to the native loop mailbox in
+`src/azstem/sdk_exit.c`. Cue operations use the same queue and reach the native cue
+control, collection and persistence adapters. See the [native command guide](CORE-SDK-NATIVE-COMMANDS.md)
+for the firmware paths and the [SDK integration tests](CORE-SDK-AUTOMATION.md) for their checks.
 
 ## Storage, ownership and retry contract
 
@@ -21,8 +20,7 @@ Request IDs are scoped to the owner and must increase across new accepted submis
 The caller must serialize ID allocation **and submission**; allocating IDs atomically and
 then submitting concurrently can arrive out of order. An out-of-order fresh ID returns
 `AZ_STALE`, a rejected result, and internal detail `SCMD_DETAIL_ID_ORDER` before acceptance.
-Failed admission does not consume its ID. Core-issued reservations can replace this policy
-later without changing the internal dispatch token.
+Failed admission leaves its ID available for retry.
 
 An identical retained request returns its existing result even if the deadline, load or
 capability has subsequently changed. Changed arguments with the same owner/ID return
@@ -122,23 +120,23 @@ journal sequences never wrap; admission reserves enough terminal-event sequence 
 all outstanding records. Destroy only after consumers, native callbacks and owner-thread
 work stop and all records have been released.
 
-`sdk_command.c` holds one shared production engine behind authenticated legacy query,
-cancel and release wrappers plus the appended async submit/acknowledge entries. The existing
-submit wrapper validates the complete request and routes the 26 native-load
-operation IDs through the available loop/cue endpoint capabilities. Transient loop,
-main-cue and hot-trigger actions use their native control paths; saved cue/loop and
-metadata edits use native selection and persistence. Unavailable operations return
-a correlated unsupported result; no synthetic adapter is exposed. Unsupported submission publishes no
-accepted record or event. Unknown request IDs return `AZ_STALE`. These wrappers retain the
-core's module/caller and playback-callback authentication checks.
+`sdk_command_service.c` owns the single production engine. `sdk_track.c` and
+`sdk_command.c` authenticate legacy and async callers before passing requests to the
+service. Admission validates the request and routes operations from `AZ_CMD_LOOP_IN`
+through `AZ_CMD_CUE_LOOP_SET` by the available loop and cue capabilities. A batch
+uses the same store and requires the native cue snapshot and write capabilities as well
+as cue presentation. Transient loop, main-cue and hot-trigger actions use native control
+paths. Saved cue, loop and metadata edits use native selection and persistence.
+Unsupported submission returns a correlated refusal before creating an accepted record.
+Result lookup for an unknown request returns `AZ_STALE`.
 
 The appended public service table and SDK harness expose authenticated async submit,
 acknowledge, cancellation and legacy compatibility queries with size checks. The harness accepts the current native-load
 and native-cue selector envelopes but keeps synthetic command capabilities zero.
-Runtime tests must call the public service and assert the actual native effect,
-correct completion/cancellation and persistence where applicable. Result-event
-projection and unrelated live-state work are separate from proving these polling
-command paths. Do not enable a synthetic adapter as a native implementation.
+Runtime tests call the public service and check completion or cancellation and
+persistence where applicable. Check the native effect through a separate observation
+when one is available. The [integration tests](CORE-SDK-AUTOMATION.md#public-loop-command-probe)
+identify loop fields whose confirmation comes from the native receipt.
 
 The append-only async entries deliver immutable `TERMINAL` and `RELEASED` records on the UI
 thread. Native receipts wake the autonomous dispatcher; the overlay wait loop drains at most
@@ -162,7 +160,7 @@ SAN=asan bash tests/sdk-command.sh
 SAN=tsan bash tests/sdk-command.sh
 ```
 
-The production header is compiled directly. Fourteen named suites cover ABI envelopes,
+The suites compile the production header directly and cover ABI envelopes,
 admission, persistence, owner-scoped retries and replay prevention, revalidation, deadlines,
 FIFO ordering, independent decks, in-flight uncertainty, late completion, cancellation races,
 lease lifetime, malformed native completion, clock/adapter failures, wrong-thread/transient

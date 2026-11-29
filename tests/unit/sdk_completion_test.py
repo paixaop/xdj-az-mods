@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 REQUIRED = (
     "native-c", "records", "automation", "time", "command", "command-delivery", "exit", "cue-actor", "cue-store", "cue-lifecycle", "cue-persist", "cue-recall", "cue-stage", "cue-commands", "stored", "live", "sources", "native-commands", "load",
     "load-lifecycle", "vtable", "hook-install", "source-probe", "load-probe",
-    "wave-overview", "wave-report",
+    "wave-overview", "wave-report", "playlist-order",
 )
 
 
@@ -73,6 +73,15 @@ class CompletionRunner(unittest.TestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertEqual(ran, list(REQUIRED))
                 self.assertIn("SDK COMPLETION: INCOMPLETE", result.stdout)
+                self.assertNotIn("SDK COMPLETION: OK", result.stdout)
+
+    def test_compile_only_waveform_suite_is_incomplete(self):
+        for name, bundle in (("wave-overview", "overview"), ("wave-report", "report")):
+            with self.subTest(name=name):
+                result, ran, _ = self.run_fixture({name: "echo 'Compile-only " + bundle + " bundle: /tmp/bundle'\n"})
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertEqual(ran, list(REQUIRED))
+                self.assertIn("SDK INCOMPLETE: " + name, result.stdout)
                 self.assertNotIn("SDK COMPLETION: OK", result.stdout)
 
 

@@ -1,5 +1,9 @@
 # SDK native command boundary
 
+How the core dispatches and confirms native loop and cue commands. For the
+public request format and completion protocol, see the
+[SDK track data guide](https://github.com/paixaop/az-mods-sdk/blob/main/docs/13-track-data.md#asynchronous-command-ownership).
+
 Transient loop operations 1–12 use the shared asynchronous native backend for
 both firmware profiles and start by default. Explicit `azmod.track-data.off` or
 `azmod.native-load.off` disables the command backend at startup.
@@ -98,11 +102,12 @@ inside the next successful preProcess binding. No facade mutation runs after
 postProcess. Set-subobject task-box, availability, Quantize and context bindings
 must match the owned control facade before invoking any new route.
 
-Polling collects copied receipts and performs SDK deadline cleanup; consumers
-release terminal results. The inspector's Control page demonstrates this protocol.
-Host fixtures exercise deferred native-shaped command chains. Public SDK tests
-in an owned emulator additionally check the requested firmware effects. Physical
-hardware acceptance requires separate deployment and testing on a deck.
+The dispatcher collects copied receipts and advances deadlines independently of a
+polling client. The SDK's [Library Inspector](https://github.com/paixaop/az-mods-sdk/tree/main/examples/library-inspector)
+Control page demonstrates async completion and acknowledgement. Host fixtures
+exercise deferred commands through test adapters. Emulator tests call the public
+SDK and check firmware effects. Physical acceptance requires deployment and testing
+on a deck.
 
 ## Native cue operations
 

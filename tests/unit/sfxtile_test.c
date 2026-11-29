@@ -121,8 +121,10 @@ int main(void) {
     CHECK(idx(comp, 0) == -1, "null array accepted");
     native(300); /* an absurd count */
     CHECK(idx(comp, 0) == -1 && cnt() == 300, "count 300 accepted");
-    native(3); /* too short to hold our tail */
-    CHECK(idx(comp, 0) == -1 && cnt() == 3, "count 3 accepted");
+    if (!fails) {
+        native(3); /* too short to hold our tail */
+        CHECK(idx(comp, 0) == -1 && cnt() == 3, "count 3 accepted");
+    }
 
     for (int i = 0; i < g_nblocks; i++)
         free(g_blocks[i]);

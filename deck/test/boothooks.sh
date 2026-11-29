@@ -47,6 +47,9 @@ ctl "k1 on a hook that writes no exclusion" "$excl"
 unset AZ_TESTMODE_CONF AZ_LOG
 
 # ---- az-bootlog ------------------------------------------------------------------------
+# The development diagnostic and its service must stay out of the release.
+chk "boot snapshot diagnostic is excluded from the staged payload" \
+    '[ ! -e /p/usr/sbin/az-bootlog ] && [ ! -e /p/etc/systemd/system/az-bootlog.service ]'
 # FIXTURE: az-bootlog finds the stick through /proc/mounts (a /dev/sd* device), so the
 # stick is a loop device behind a /dev/sda node, mounted read-only as stock mounts it.
 apk add -q dosfstools >/dev/null 2>&1 || { echo "FAIL fixture: apk add dosfstools"; exit 1; }

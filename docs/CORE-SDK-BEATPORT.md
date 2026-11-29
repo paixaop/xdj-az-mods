@@ -3,7 +3,9 @@
 Core 1.2.8 supplies `az_core_v1.beatport_login_service`. Beatport Remember
 0.3.0 uses this public service and contains no firmware hooks or native object
 pointers. The service supports EP147 2.00 only; unsupported firmware or a failed
-native-hook installation returns `NULL`.
+native-hook installation returns `NULL`. See the
+[SDK Beatport login reference](https://github.com/paixaop/az-mods-sdk/blob/main/docs/API.md#beatport-login-service)
+for client code and status fields.
 
 ## Thread ownership and lifetime
 

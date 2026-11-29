@@ -9,6 +9,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include HCANLZ_HDR
+#define FAULT_WITNESS_MARKER "CONTROL FAULT: hot-cue section exceeds the fixture file length"
+#include "fault_witness.h"
 
 static uint8_t buf[4096];
 static size_t blen;
@@ -201,9 +203,11 @@ int main(void) {
     CHECK("a list counting more entries than it holds is malformed", hc_anlz_hot_cues(buf, blen, c) == -1);
 
     ext_six(1);
+    fault_witness_arm();
     CHECK("a file cut short is malformed", hc_anlz_hot_cues(buf, blen - 9, c) == -1);
     put32(28 + 8, 0x7fffffff);
     CHECK("a section longer than the file is malformed", hc_anlz_hot_cues(buf, blen, c) == -1);
+    fault_witness_disarm();
 
     file_start();
     o = pco2(1, 1);
@@ -238,9 +242,11 @@ int main(void) {
     ext_six(0);
     CHECK("cue sections only: PCOB without PCO2, the same", pick_agrees(blen));
     ext_six(1);
+    fault_witness_arm();
     CHECK("cue sections only: a file cut short, malformed both ways", pick_agrees(blen - 9));
     put32(28 + 8, 0x7fffffff);
     CHECK("cue sections only: a section longer than the file, malformed both ways", pick_agrees(blen));
+    fault_witness_disarm();
     file_start();
     o = pcob(1, 3);
     pcpt(1, 10);

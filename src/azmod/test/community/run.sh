@@ -4,7 +4,9 @@
 # that holds azmod/):  bash azmod/test/community/run.sh
 # Every case is a real mod .so, a real stage dir and the real community.c.
 set -u
-T=$(cd "$(dirname "$0")" && pwd); A=$T/../..; W=/tmp/cmtest; rm -rf $W; mkdir -p $W
+T=$(cd "$(dirname "$0")" && pwd); A=$T/../..
+W=$(mktemp -d /tmp/cmtest.XXXXXX) || exit 1
+trap 'rm -rf "$W"' EXIT
 CC=${CC:-gcc}
 # the harness (the host and community.c) may be built with a sanitizer: HARNESS_CC; the mods never are,
 # since the host refuses a mod that links a sanitizer runtime as it would on a deck
@@ -18,18 +20,22 @@ ok(){ cv; if eval "$2"; then PASS=$((PASS+1)); echo "PASS $1"; else FAIL=$((FAIL
 $HCC -O1 -g -Wall -I$A -DCM_ROOT="\"$W/root\"" -DCM_LOGDIR="\"$W/log\"" -DCM_USB_ROOT="\"$W/usb\"" -no-pie -o $W/harness $T/harness.c $A/sdk_command_engine.c $A/sdk_command_service.c $A/sdk_status_engine.c -pthread -ldl -lm -rdynamic 2>$W/cc.log || { cat $W/cc.log; exit 1; }
 TAG=$($W/harness tag); read A0 A1 < <($W/harness addrs)
 echo "tag $TAG"
-$W/harness tagmp > $W/out
-ok "tag stable when code pages are re-protected (hooks)" 'grep -q STABLE $W/out'
+tagmp_rc=0; $W/harness tagmp > $W/out 2>&1 || tagmp_rc=$?
+ok "tag stable when code pages are re-protected (hooks)" '[ "$tagmp_rc" = 0 ] && grep -Fqx "$TAG $TAG STABLE" $W/out'
+tagmp_rc=0; $W/harness tagmp bad-page > $W/out 2>&1 || tagmp_rc=$?
+ok "CONTROL: a failed page protection change cannot certify the tag" \
+    '[ "$tagmp_rc" = 2 ] && grep -q "^tagmp mprotect:" $W/out && ! grep -q STABLE $W/out'
 # the community Reload confirm asks whenever a track is loaded, also on a stick without stems
 ok "Reload confirm: a loaded deck asks, with no STEMS tree on the stick" '[ "$($W/harness anyloaded 1)" = 1 ]'
 ok "Reload confirm: decks not known asks" '[ "$($W/harness anyloaded -1)" = 1 ]'
 ok "Reload confirm: every deck empty does not ask" '[ "$($W/harness anyloaded 0)" = 0 ]'
 ok "CONTROL: the stems export alone answers \"nothing loaded\" for that deck (the old question)" '[ "$($W/harness anyloaded-old)" = 0 ]'
-cp $W/harness $T/.harness.bin 2>/dev/null   # for tagoracle.py, run on the host (no python in the build container)
+# The independent ELF oracle runs on the host, against the specific binary from this run.
+if [ -n "${CM_HARNESS_OUT:-}" ]; then cp $W/harness "$CM_HARNESS_OUT" || exit 1; fi
 mod(){  # mod <id> <extra cflags...>
     local id=$1; shift
     mkdir -p $W/root/az-usbload/community/$id
-    $CC -O1 -fPIC -shared -fvisibility=hidden -I$A -DMOD_ID="\"$id\"" "$@" -o $W/root/az-usbload/community/$id/$id.so $T/mods.c ${MODLIBS:-} 2>>$W/cc.log || { echo "mod $id build failed"; cat $W/cc.log; exit 1; }
+    $CC -O1 -fPIC -shared -fvisibility=hidden -I$A -DMOD_ID="\"$id\"" -DCM_FIXTURE_ROOT="\"$W\"" "$@" -o $W/root/az-usbload/community/$id/$id.so $T/mods.c ${MODLIBS:-} 2>>$W/cc.log || { echo "mod $id build failed"; cat $W/cc.log; exit 1; }
 }
 manifest(){  # manifest <id> <firmware-json> <hooks> [extra]
     printf '{"azmod":1,"id":"%s","name":"Test %s","version":"1.0.0","author":"t","summary":"s","source":"https://example.com/x","api":2,"firmware":%s,"hooks":%s%s}\n' \
@@ -167,9 +173,12 @@ ok "a plain manifest beside them loads (CONTROL)" '[ "$(st plain)" = 1 ]'
 # 1f. a mod changing a setting every tick: written at most every 5 s (p7 is small flash), and a
 # one-off change still reaches the file at once (control: the good-any run above wrote ticked=1)
 reset; mod hammer -DMOD_HAMMER; manifest hammer '["any"]' false; enable hammer
-$W/harness init run > $W/out
-ok "a setting changed every tick: at most ~20 writes in 95 s" 'n=$(sed -n "s/^CFGWRITES //p" $W/out); [ -n "$n" ] && [ "$n" -le 22 ] && [ "$n" -ge 2 ]'
-ok "the latest value still lands"                           'grep -q "^every_tick=" $W/cv/hammer.cfg'
+settings_rc=0; $W/harness init settings > $W/out 2>&1 || settings_rc=$?
+shortest_settings_gap(){ awk '/^CFGSAVES [0-9]+ [0-9]+$/ && $2 >= 2 { print $3 }' $W/out; }
+ok "a setting changed every tick: each successful save is at least five seconds apart" \
+    '[ "$settings_rc" = 0 ] && gap=$(shortest_settings_gap) && [ -n "$gap" ] && [ "$gap" -ge 5000 ]'
+# The fixture produces 2300 distinct updates and stays quiet through the trailing flush.
+ok "the latest value still lands"                           'grep -qx "every_tick=2300" $W/cv/hammer.cfg'
 
 # 1g. on_frame runs on the control bus (real-time): its log line is queued and written by the next
 # tick, a settings call there is refused (never blocks the bus); tick-time settings still work (control)
@@ -626,6 +635,15 @@ ctl_core stems 's/    struct azstem_deck_snap s;\n    return cm_snap\(d, &s\) ==
 reset; mod decks-mod -DMOD_DECKS; manifest decks-mod '["any"]' false; enable decks-mod
 CM_TEST_DECKS=LE $W/harness-stems init run > $W/out
 ok "CONTROL: following the stems' track, a loaded deck without a STEMS tree reads 0" 'grep -qx "loaded0=0" $W/cv/decks-mod.cfg'
+ctl_core stalecfg 's/(static void cm_cfg_set_u\(.*?if \(!strcmp\(c->cfg\[i\]\.k, key\)\) \{)/$1 if (!strcmp(key, "every_tick")) return;/s'
+reset; mod hammer -DMOD_HAMMER; manifest hammer '["any"]' false; enable hammer
+$W/harness-stalecfg init run > $W/out
+ok "CONTROL: a first-write-only setting leaves stale data after the trailing flush" 'grep -qx "every_tick=1" $W/cv/hammer.cfg'
+ctl_core shortcfg 's/^#define CM_CFG_BUSY_MS 5000/#define CM_CFG_BUSY_MS 4500/m'
+reset; mod hammer -DMOD_HAMMER; manifest hammer '["any"]' false; enable hammer
+settings_rc=0; $W/harness-shortcfg init settings > $W/out 2>&1 || settings_rc=$?
+ok "CONTROL: a 4500 ms settings interval violates the five-second minimum" \
+    '[ "$settings_rc" = 0 ] && [ "$(shortest_settings_gap)" = 4500 ]'
 # 11. Turning a mod off and on while the deck runs (az_mod_v1.stop): only a mod with stop() and
 #     nothing that lasts until the next start; nothing is called into it between stop() and init();
 #     the stage says what was chosen, so a restart without a re-mirror agrees
@@ -651,11 +669,15 @@ ok "turned on live without stop(): waits for a reload (twice), the stage says on
 reset; mod live-mod -DMOD_LIVE; manifest live-mod '["any"]' false; enable live-mod
 $W/harness init livestress live-mod 40 > $W/out
 ok "40 live offs and ons while the bus thread runs frames: no call outside init()..stop()" 'grep -q "^STRESS bad=0 overlap=0 filtered=[1-9][0-9]* frames=[1-9][0-9]* filters=1 state=1" $W/out'
+reset; mod live-mod -DMOD_LIVE; manifest live-mod '["any"]' false; enable live-mod
+drain_rc=0; $W/harness init livedrain live-mod > $W/out 2>&1 || drain_rc=$?
+ok "live off drains a callback already in flight before calling stop" \
+    '[ "$drain_rc" = 0 ] && grep -qx "DRAIN rc=1 waited=1 stops=1 overlap=0" $W/out'
 ctl_core nodrain 's/    while \(__atomic_load_n\(&c->inflight, __ATOMIC_SEQ_CST\) && k\+\+ < CM_LIVE_DRAIN_MS\) cm_wait_ms\(1\);\n    if \(__atomic_load_n\(&c->inflight, __ATOMIC_SEQ_CST\)\) \{/    if (0) {/'
 reset; mod live-mod -DMOD_LIVE; manifest live-mod '["any"]' false; enable live-mod
-# the race is this control's point: its sanitizer report is not one of the suite's
-TSAN_OPTIONS="${TSAN_OPTIONS:-}:report_bugs=0" $W/harness-nodrain init livestress live-mod 40 > $W/out
-ok "CONTROL: without waiting for calls in flight, stop() runs during one" 'grep -q "^STRESS bad=0 overlap=[1-9]" $W/out'
+drain_rc=0; $W/harness-nodrain init livedrain live-mod > $W/out 2>&1 || drain_rc=$?
+ok "CONTROL: without waiting for calls in flight, stop() runs during one" \
+    '[ "$drain_rc" = 0 ] && grep -qx "DRAIN rc=1 waited=0 stops=1 overlap=1" $W/out'
 # 12. A service as the last statement of a callback: a tail call at -O2, unless the mod is built
 #     with the SDK template's -fno-optimize-sibling-calls; the refusal names that flag
 reset; mod tail-flag -DMOD_LIVE -DMOD_TAILSTOP -O2 -fno-optimize-sibling-calls; manifest tail-flag '["any"]' false; enable tail-flag

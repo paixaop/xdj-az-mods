@@ -3,21 +3,20 @@
 The deck-side machinery behind Community Mods: the fetcher that browses repositories and
 installs packages onto the USB, the files it shares with the Mod Menu, how the loader
 carries installed mods onto the deck, and how the core loads, checks, quarantines and blames
-them. Writing a mod, its API, the package, `azmod.json` and publishing a repository are in the
-[AZ-MODS SDK](https://github.com/Kyle-Hosman/az-mods-sdk)
-([Packaging and publishing](https://github.com/Kyle-Hosman/az-mods-sdk/blob/main/docs/06-publishing.md));
-the stability practices for a mod's code are in its
-[Guidelines](https://github.com/Kyle-Hosman/az-mods-sdk/blob/main/docs/GUIDELINES.md).
+them. The [SDK API reference](https://github.com/paixaop/az-mods-sdk/blob/main/docs/API.md)
+covers writing a mod for this core. Use [Packaging and publishing](https://github.com/Kyle-Hosman/az-mods-sdk/blob/main/docs/06-publishing.md)
+for the package, `azmod.json` and publishing a repository. See the SDK
+[Guidelines](https://github.com/paixaop/az-mods-sdk/blob/main/docs/GUIDELINES.md) for stability practices.
 
 | Part | File | Runs |
 |---|---|---|
 | Fetcher | `deck/stick/deck/lib/az-community` | shell script under the loader's request watcher, outside EP147 |
 | Watcher and mirror | `deck/payload/usr/sbin/az-usbload` (`modupdate_watch`, `community_mirror`) | at boot, and while waiting for requests |
 | Core host | `src/azmod/community.c` | inside EP147, on the overlay thread |
-| Mod services | `src/azmod/sdk_*.c` (part of the azmod unit, beside `community.c`) | inside EP147 |
+| Mod services | `src/azmod/sdk_*.c` and the private units in [Core service ownership](../ARCHITECTURE.md#10-core-service-ownership) | inside EP147 |
 | Mod Menu screens | `src/azmod/screen_community.c` (part of `menu.c`'s translation unit) | inside EP147, on the overlay thread |
 | Tile icons | `src/azmod/community_icons.c` | inside EP147: decoded on its message thread, drawn by the overlay thread |
-| ABI | `src/azmod/azmod-mod.h` | the same file as the SDK's `include/azmod-mod.h` |
+| ABI | `src/azmod/azmod-mod.h` | the same file as the [public SDK header](https://github.com/paixaop/az-mods-sdk/blob/main/include/azmod-mod.h) |
 
 ## Trust model
 
@@ -29,7 +28,7 @@ library is not a sandbox. The design rests on four properties:
 | What cannot be vouched for is refused before any of its code runs | [Install](#install), [The start checks](#the-start-checks) |
 | A mod that crashes or freezes the deck is suspended at the next start | [Quarantine and crash blame](#quarantine-and-crash-blame) |
 | The DJ can always get back to official-only mods from the deck | [The trust screen and the switches](#the-trust-screen-and-the-switches) |
-| Authors get a validator (the SDK's `azmod-pack`) that runs the checks the deck runs | the SDK |
+| Authors can validate a package and its mod ABI using the SDK's `azmod-pack` | the SDK |
 
 Three structural rules follow:
 
@@ -536,11 +535,15 @@ installed=<YYYY-MM-DD HH:MM>
 `repo` is the normalized repository file URL; `sha256` and `size` are the package's. The catalog's
 `installed` field, the one-repository-per-id rule, the core's owner stamps and the AZ-MODS
 desktop app (which installs into the same layout and writes the same record) all key on it.
-The app follows the same install rules: it refuses what the core would refuse (the manifest
-rules below, the 16383-byte manifest), and an update keeps a turned-off mod turned off (its
-`community-mods.<id> = off` stays).
+An update keeps a turned-off mod turned off (`community-mods.<id> = off` stays). The core
+applies its [start checks](#the-start-checks) regardless of how a mod reached the USB.
 
 ### The manifest check
+
+The on-deck repository fetcher in `deck/stick/deck/lib/az-community` accepts only
+`"api": 1`. The core in this checkout requires `"api": 2` at load time. An API 2
+package fails the fetcher's manifest check. For local testing, follow the SDK's
+[USB copy and approval procedure](https://github.com/paixaop/az-mods-sdk/blob/main/docs/04-testing.md#by-copying-it-to-the-usb).
 
 The fetcher checks the package's `azmod.json` against the repository file entry it came from, in this
 order:
@@ -742,7 +745,7 @@ For each enabled mod, in order:
 | 2 | `azmod.json` readable (the core reads at most 16383 bytes), one flat object, no nested objects, no repeated keys | Missing azmod.json, or the scanner's reason |
 | 3 | its `id` equals the folder name | azmod.json is for a different mod id |
 | 4 | no `<id>.crashed` in the settings folder (unless the owner stamp names another owner) | Suspended: it crashed the deck / Suspended: the deck stopped while this mod was starting |
-| 5 | `api` equals `AZ_MOD_ABI` (1) | Made for mod API N; this AZ-MODS has 1 |
+| 5 | `api` equals `AZ_MOD_ABI` (2) | Made for mod API N; this AZ-MODS has 2 |
 | 6 | `min_core` absent, or `MAJOR.MINOR.PATCH` not above `AZ_CORE_VERSION` | Needs AZ-MODS X or newer / azmod.json min_core is not MAJOR.MINOR.PATCH |
 | 7 | `source` present | No source link in azmod.json |
 | 8 | `firmware` lists the running tag, or `any` | azmod.json has no readable firmware list / Not made for this firmware / This deck's firmware could not be identified |
@@ -800,6 +803,24 @@ that was never loaded (refused, turned off, waiting for approval) has no code ra
 nothing may act as it. A refusal is logged once per service and mod. The same services are
 refused when called from `on_frame`, which runs on the real-time control bus thread; those
 refusals are counted and logged by the overlay tick.
+
+### Native Browse sources and text entry
+
+`sdk_source_browser.c` installs the source hooks on EP147 2.00 and adds registered
+sources to Browse. Registration belongs to the mod's `init` and makes a source-owning
+mod require reload to turn off. The provider table is exposed when the native provider
+adapter is available. `source_provider_runtime.c` moves search and load work through
+copied requests and tickets. Deferred firmware objects stay on the message thread.
+See the [SDK source service reference](https://github.com/paixaop/az-mods-sdk/blob/main/docs/API.md#source-browser).
+
+`sdk_text_entry.c` owns the overlay dialog and checks the submitting mod and view.
+`text_entry_native.c` owns the keyboard widget and controller on EP147's message thread
+and passes a copied text snapshot to the overlay. The overlay cancels the prompt when
+its owning view closes. See the [SDK text entry reference](https://github.com/paixaop/az-mods-sdk/blob/main/docs/API.md#native-text-entry).
+
+Run `bash tests/sdk-source-browser-native.sh` for source routing, provider lifetime and
+import fixtures. The `native text entry` suite in `tests/unit/run.sh` checks the dialog
+against a controlled firmware peer.
 
 ### Settings, data and assets
 
