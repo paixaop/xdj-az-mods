@@ -10,7 +10,8 @@ import tempfile
 import unittest
 
 EXTENSIONS = ["native-c", "records", "automation", "time", "command", "command-delivery", "exit", "cue-actor", "cue-store", "cue-lifecycle", "cue-persist", "cue-recall", "cue-stage", "cue-commands", "stored", "live", "sources", "native-commands", "load",
-              "load-lifecycle", "vtable", "hook-install", "source-probe", "load-probe", "wave-overview", "wave-report"]
+              "load-lifecycle", "vtable", "hook-install", "source-probe", "load-probe", "wave-overview", "wave-report",
+              "playlist-order"]
 
 
 FAKE_PROBE = '''#!/usr/bin/env python3
@@ -142,7 +143,64 @@ class SanitizerPreflightTests(unittest.TestCase):
         result = subprocess.run([str(self.limit), "0", "/bin/sh", "-c", "exit 0"])
         self.assertEqual(result.returncode, 125)
 
-    def run_linux_fixture(self, preflight_status, only=False, fail_mode="", sdk_fail_mode="", overview_fail_mode=""):
+    def test_control_requires_the_expected_assertion_and_exit_status(self):
+        runner = (self.root / "tests/unit/run.sh").read_text()
+        control = "control() {\n" + runner.split("\ncontrol() {\n", 1)[1].split("\n}\n", 1)[0] + "\n}\n"
+        caller = '''SAN= COVERAGE= COMPILE_ONLY= broken_controls=0
+body=$1; shift
+control "$@" fixture sh -c "$body"
+exit "$broken_controls"
+'''
+        cases = (
+            ("target assertion", "echo 'FAIL  spool apply: expected assertion'; exit 1", 0, True),
+            ("survived", "exit 0", 1, True),
+            ("missing setup", "exit 2", 1, True),
+            ("unrelated assertion", "echo 'FAIL  spool apply: some other assertion'; exit 1", 1, True),
+            ("crash after assertion", "echo 'FAIL  spool apply: expected assertion'; kill -SEGV $$", 1, True),
+            ("legacy test returns failure", "exit 1", 0, False),
+            ("legacy setup failure", "exit 2", 1, False),
+            ("legacy unrelated abort", "kill -ABRT $$", 1, False),
+            ("legacy assertion abort", "echo 'Assertion failed: (fixture)'; kill -ABRT $$", 0, False),
+        )
+        with tempfile.TemporaryDirectory(dir=self.directory.name) as directory:
+            for name, body, expected_status, exact in cases:
+                with self.subTest(name=name):
+                    args = ["--assertion", "FAIL  spool apply: expected assertion"] if exact else []
+                    result = subprocess.run(["bash", "-c", control + caller, "_", body, *args],
+                                            env={**os.environ, "OUT": directory},
+                                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                            universal_newlines=True, timeout=10)
+                    self.assertEqual(result.returncode, expected_status, result.stdout)
+                    self.assertEqual("CONTROL FAILED AS REQUIRED" in result.stdout, expected_status == 0)
+
+    def test_control_requires_the_documented_fault_or_exit_diagnostic(self):
+        runner = (self.root / "tests/unit/run.sh").read_text()
+        control = "control() {\n" + runner.split("\ncontrol() {\n", 1)[1].split("\n}\n", 1)[0] + "\n}\n"
+        caller = '''SAN= COVERAGE= COMPILE_ONLY= broken_controls=0
+control --diagnostic "$1" "$2" fixture sh -c "$3"
+exit "$broken_controls"
+'''
+        cases = (
+            ("3", "CRC failure", "echo 'CRC failure'; exit 3", 0),
+            ("3", "CRC failure", "echo 'CRC failure'; exit 1", 1),
+            ("3", "CRC failure", "exit 3", 1),
+            ("memory-fault", "guard fault", "echo 'guard fault'; kill -BUS $$", 0),
+            ("memory-fault", "guard fault", "echo 'guard fault'; kill -SEGV $$", 0),
+            ("memory-fault", "guard fault", "echo 'guard fault'; kill -ABRT $$", 1),
+            ("memory-fault", "guard fault", "echo 'unrelated fault'; kill -SEGV $$", 1),
+        )
+        with tempfile.TemporaryDirectory(dir=self.directory.name) as directory:
+            for status, diagnostic, body, expected_status in cases:
+                with self.subTest(body=body):
+                    result = subprocess.run(["bash", "-c", control + caller, "_", status, diagnostic, body],
+                                            env={**os.environ, "OUT": directory},
+                                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                            universal_newlines=True, timeout=10)
+                    self.assertEqual(result.returncode, expected_status, result.stdout)
+                    self.assertEqual("CONTROL FAILED AS REQUIRED" in result.stdout, expected_status == 0)
+
+    def run_linux_fixture(self, preflight_status, only=False, fail_mode="", sdk_fail_mode="", overview_fail_mode="",
+                          compile_only=False, wrong_phase=""):
         with tempfile.TemporaryDirectory(dir=self.directory.name) as directory:
             root = pathlib.Path(directory)
             (root / "tests").mkdir()
@@ -155,7 +213,16 @@ class SanitizerPreflightTests(unittest.TestCase):
                 '#!/bin/sh\nprintf "fixture preflight exit=%s\\n" "$PREFLIGHT_TEST_STATUS"\nexit "$PREFLIGHT_TEST_STATUS"\n')
             (root / "tests/run.sh").write_text(
                 '#!/bin/sh\nprintf "%s\\n" "${SAN:-plain}" >>"$PREFLIGHT_TEST_CALLS"\n'
-                'echo "UNIT TESTS: fixture"\n[ "${SAN:-plain}" != "$PREFLIGHT_TEST_FAIL_MODE" ]\n')
+                'if [ "$PREFLIGHT_TEST_COMPILE_ONLY" = 1 ]; then\n'
+                '    echo "UNIT TESTS (compile only): OK (fixture)"; exit 0\n'
+                'fi\n'
+                'tag=${SAN:-plain}\n'
+                'if [ "$tag" = "$PREFLIGHT_TEST_WRONG_PHASE" ]; then\n'
+                '    case "$tag" in asan) tag=plain ;; *) tag=asan ;; esac\n'
+                'fi\n'
+                'if [ "$tag" = plain ]; then echo "UNIT TESTS: OK (fixture)";\n'
+                'else echo "UNIT TESTS ($tag): OK (fixture)"; fi\n'
+                '[ "${SAN:-plain}" != "$PREFLIGHT_TEST_FAIL_MODE" ]\n')
             (root / "tests/sdk-completion.sh").write_text(
                 '#!/bin/sh\n[ "$1" = --extensions-only ] || exit 2\n'
                 'printf "%s\\n" "${SAN:-plain}" >>"$PREFLIGHT_TEST_SDK_CALLS"\n'
@@ -194,6 +261,8 @@ sys.exit(result.returncode)
                 "PREFLIGHT_TEST_STATUS": str(preflight_status),
                 "PREFLIGHT_TEST_CALLS": str(calls),
                 "PREFLIGHT_TEST_FAIL_MODE": fail_mode,
+                "PREFLIGHT_TEST_COMPILE_ONLY": str(int(compile_only)),
+                "PREFLIGHT_TEST_WRONG_PHASE": wrong_phase,
                 "PREFLIGHT_TEST_SDK_CALLS": str(sdk_calls),
                 "PREFLIGHT_TEST_SDK_FAIL_MODE": sdk_fail_mode,
                 "PREFLIGHT_TEST_OVERVIEW_FAIL_MODE": overview_fail_mode,
@@ -216,6 +285,22 @@ sys.exit(result.returncode)
         self.assertEqual(sdk_modes, ["plain", "asan", "tsan"])
         self.assertEqual(result.stdout.count("fixture controller regression ran"), 4)
         self.assertEqual(result.stdout.count("fixture overview"), 3)
+
+    def test_full_linux_suite_rejects_compile_only_status(self):
+        result, modes, sdk_modes = self.run_linux_fixture(0, compile_only=True)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertEqual(modes, ["plain", "asan", "tsan"])
+        self.assertEqual(sdk_modes, ["plain", "asan", "tsan"])
+        self.assertEqual(result.stdout.count("UNIT TESTS: no behavioral success for"), 3)
+
+    def test_full_linux_suite_rejects_success_from_a_different_phase(self):
+        for phase in ("plain", "asan", "tsan"):
+            with self.subTest(phase=phase):
+                result, modes, sdk_modes = self.run_linux_fixture(0, wrong_phase=phase)
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertEqual(modes, ["plain", "asan", "tsan"])
+                self.assertEqual(sdk_modes, ["plain", "asan", "tsan"])
+                self.assertIn("UNIT TESTS: no behavioral success for " + phase, result.stdout)
 
     def test_unavailable_runtime_blocks_full_linux_suite(self):
         result, modes, sdk_modes = self.run_linux_fixture(2)
@@ -305,13 +390,13 @@ sys.exit(result.returncode)
     def test_completion_failed_suite_does_not_hide_later_results(self):
         result, names = self.run_completion_fixture("failed")
         self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertEqual(names[-1], "wave-report")
+        self.assertEqual(names[-1], "playlist-order")
 
     def test_completion_zero_and_77_skips_are_incomplete(self):
         for scenario in ("skip-zero", "skip-77"):
             result, names = self.run_completion_fixture(scenario)
             self.assertEqual(result.returncode, 2, result.stdout)
-            self.assertEqual(names[-1], "wave-report")
+            self.assertEqual(names[-1], "playlist-order")
             self.assertIn("SDK COMPLETION: INCOMPLETE", result.stdout)
             self.assertNotIn("SDK COMPLETION: OK", result.stdout)
 

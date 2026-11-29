@@ -3,6 +3,7 @@
  * borrows, loading real test mods (mods.c) from a temp stage. Run by run.sh in the build
  * container. Usage: harness <root> init|tick <ms>|tag|claim <id> <addr-kind>|starting */
 #define _GNU_SOURCE
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -131,6 +132,28 @@ static int crash_peek8(uintptr_t a, uintptr_t *out) {
 /* the settings file azmod.c owns (g_conf): the harness loads it at start, the flush saves it */
 #include "../../azconf.c"
 #define CONF_PATH CM_ROOT "/azmod.conf"
+static struct {
+    bool enabled;
+    unsigned writes;
+    long last_ms, shortest_ms;
+} g_cfg_save_trace;
+
+/* Keep the real filesystem write and record its completion on the fixture clock. */
+static int traced_azconf_save(struct azconf *conf, const char *path) {
+    int status = azconf_save(conf, path);
+    if (status || !g_cfg_save_trace.enabled)
+        return status;
+    long now = now_ms();
+    if (g_cfg_save_trace.writes) {
+        long elapsed = now - g_cfg_save_trace.last_ms;
+        if (g_cfg_save_trace.writes == 1 || elapsed < g_cfg_save_trace.shortest_ms)
+            g_cfg_save_trace.shortest_ms = elapsed;
+    }
+    g_cfg_save_trace.writes++;
+    g_cfg_save_trace.last_ms = now;
+    return status;
+}
+
 static struct azconf *g_conf;
 static int g_conf_readonly;
 static long g_rtick_n; /* pad_leds.c's repaint tick count (the quarantine's heartbeat): none here */
@@ -147,7 +170,12 @@ static int register_row_internal(const char *mod_id, const az_feature_v2 *featur
 #else
 #define SDK_ROWS_IMPL "test/community/sdk_rows_stub.c"      /* no feature table or settings here */
 #endif
+static int live_drain_sleep(const struct timespec *delay, struct timespec *remaining);
+#define nanosleep live_drain_sleep
+#define azconf_save traced_azconf_save
 #include "../../community.c"
+#undef azconf_save
+#undef nanosleep
 #include "../../sdk_input.c"   /* the frame and touch filters: plain logic, no EP147 needed */
 
 /* azstem's exports as the Reload confirm sees them: the stems-following per-deck export says
@@ -227,16 +255,119 @@ static int status_cadence_cmd(void) {
 int az_live_probe[4]; /* the MOD_LIVE test mod's counters: inits, stops, calls outside init..stop, filter calls */
 static int g_live_stress_run;
 static long g_live_stress_frames;
+static pthread_mutex_t g_live_test_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_live_test_progress = PTHREAD_COND_INITIALIZER;
+static bool g_live_first_frame, g_live_hold_frame, g_live_frame_entered, g_live_drain_wait, g_live_release;
+
+static void check_thread(int status) {
+    if (status) {
+        fprintf(stderr, "live fixture synchronization: %s\n", strerror(status));
+        exit(2);
+    }
+}
+
+static void live_wait_for(const bool *condition) {
+    struct timespec limit;
+    if (clock_gettime(CLOCK_REALTIME, &limit)) {
+        perror("live fixture clock");
+        exit(2);
+    }
+    limit.tv_sec += 5;
+    while (!*condition)
+        check_thread(pthread_cond_timedwait(&g_live_test_progress, &g_live_test_lock, &limit));
+}
+
+void az_live_frame_checkpoint(void) {
+    check_thread(pthread_mutex_lock(&g_live_test_lock));
+    if (g_live_hold_frame) {
+        g_live_frame_entered = true;
+        check_thread(pthread_cond_broadcast(&g_live_test_progress));
+        live_wait_for(&g_live_release);
+    }
+    check_thread(pthread_mutex_unlock(&g_live_test_lock));
+}
+
+static int live_drain_sleep(const struct timespec *delay, struct timespec *remaining) {
+    check_thread(pthread_mutex_lock(&g_live_test_lock));
+    if (g_live_hold_frame && g_live_frame_entered && delay->tv_sec == 0 && delay->tv_nsec == 1000000) {
+        g_live_drain_wait = true;
+        g_live_release = true;
+        check_thread(pthread_cond_broadcast(&g_live_test_progress));
+    }
+    check_thread(pthread_mutex_unlock(&g_live_test_lock));
+    return nanosleep(delay, remaining);
+}
+
+static void *live_drain_frame(void *arg) {
+    (void) arg;
+    unsigned char frame[128] = {0};
+    community_frame(AZ_BUS_ERP_LED, frame, 0x78);
+    return NULL;
+}
+
+static int live_drain_case(const char *id) {
+    pthread_t bus;
+    g_live_hold_frame = true;
+    check_thread(pthread_create(&bus, NULL, live_drain_frame, NULL));
+    check_thread(pthread_mutex_lock(&g_live_test_lock));
+    live_wait_for(&g_live_frame_entered);
+    check_thread(pthread_mutex_unlock(&g_live_test_lock));
+    /* The real wait releases the callback. The control returns from stop first. */
+    int rc = azcm_live_set(id, 0);
+    check_thread(pthread_mutex_lock(&g_live_test_lock));
+    g_live_release = true;
+    check_thread(pthread_cond_broadcast(&g_live_test_progress));
+    check_thread(pthread_mutex_unlock(&g_live_test_lock));
+    check_thread(pthread_join(bus, NULL));
+    printf("DRAIN rc=%d waited=%d stops=%d overlap=%d\n", rc, g_live_drain_wait,
+           az_live_probe[1], az_live_probe[2]);
+    return 0;
+}
+
 static void *live_stress_bus(void *a) {   /* the bus thread: on_frame and the frame filters, non-stop */
     (void) a;
     while (__atomic_load_n(&g_live_stress_run, __ATOMIC_ACQUIRE)) {
         unsigned char fr[128] = {0};
         community_frame(AZ_BUS_ERP_LED, fr, 0x78);
         sdk_filter_run(AZ_BUS_ERP_LED, fr, 0x78);
-        __atomic_add_fetch(&g_live_stress_frames, 1, __ATOMIC_RELAXED);
+        if (__atomic_add_fetch(&g_live_stress_frames, 1, __ATOMIC_RELAXED) == 1) {
+            check_thread(pthread_mutex_lock(&g_live_test_lock));
+            g_live_first_frame = true;
+            check_thread(pthread_cond_broadcast(&g_live_test_progress));
+            check_thread(pthread_mutex_unlock(&g_live_test_lock));
+        }
     }
     return NULL;
 }
+
+static int mapping_has_permissions(uintptr_t address, const char *expected) {
+    FILE *maps = fopen("/proc/self/maps", "r");
+    if (!maps)
+        return 0;
+    char line[512], permissions[5];
+    unsigned long first, last;
+    int matches = 0;
+    while (fgets(line, sizeof line, maps)) {
+        if (sscanf(line, "%lx-%lx %4s", &first, &last, permissions) == 3 && address >= first && address < last) {
+            matches = !strncmp(permissions, expected, 3);
+            break;
+        }
+    }
+    return fclose(maps) == 0 && matches;
+}
+
+static int tag_protect(uintptr_t page, size_t page_size, int prot, const char *expected) {
+    if (mprotect((void *) page, page_size, prot)) {
+        perror("tagmp mprotect");
+        return 0;
+    }
+    if (!mapping_has_permissions(page, expected)) {
+        fprintf(stderr, "tagmp permission transition to %s not observed\n", expected);
+        return 0;
+    }
+    return 1;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "usage\n");
@@ -274,14 +405,24 @@ int main(int argc, char **argv) {
         char a[32];
         snprintf(a, sizeof a, "%s", g_cm_fwtag);
         long pg = sysconf(_SC_PAGESIZE);
+        if (pg <= 0 || (pg & (pg - 1))) {
+            fprintf(stderr, "tagmp invalid page size\n");
+            return 2;
+        }
         uintptr_t p = ((uintptr_t) &main) & ~(uintptr_t) (pg - 1);
-        mprotect((void *) p, (size_t) pg, PROT_READ | PROT_WRITE | PROT_EXEC);   /* what a hook install does */
-        uintptr_t v = (uintptr_t) &tagmp_victim;                                   /* never runs: see its comment */
-        mprotect((void *) v, (size_t) pg, PROT_READ | PROT_EXEC | PROT_WRITE);
-        mprotect((void *) v, (size_t) pg, PROT_READ);                               /* and a mis-flagged page */
+        uintptr_t v = (uintptr_t) &tagmp_victim; /* this isolated page never runs */
+        if (p == v || !mapping_has_permissions(p, "r-x") || !mapping_has_permissions(v, "r-x"))
+            return 2;
+        uintptr_t hook_page = argc == 3 && !strcmp(argv[2], "bad-page") ? p + 1 : p;
+        if (!tag_protect(hook_page, (size_t) pg, PROT_READ | PROT_WRITE | PROT_EXEC, "rwx") ||
+            !tag_protect(v, (size_t) pg, PROT_READ, "r--"))
+            return 2;
         g_cm_fwtag[0] = 0;
         g_cm_text_lo = g_cm_text_hi = 0;
         cm_derive_fwtag();
+        if (!tag_protect(v, (size_t) pg, PROT_READ | PROT_EXEC, "r-x") ||
+            !tag_protect(p, (size_t) pg, PROT_READ | PROT_EXEC, "r-x"))
+            return 2;
         printf("%s %s %s\n", a, g_cm_fwtag, strcmp(a, g_cm_fwtag) ? "MOVED" : "STABLE");
         return 0;
     }
@@ -397,19 +538,24 @@ int main(int argc, char **argv) {
         }
         return 0;
     }
+    if (argc > 3 && !strcmp(argv[2], "livedrain"))
+        return live_drain_case(argv[3]);
     if (argc > 4 && !strcmp(argv[2], "livestress")) {     /* the bus thread runs frames while the DJ turns it off and on */
         cm_mod *c = cm_find(argv[3]);
         int n = atoi(argv[4]), bad = 0;
         pthread_t t;
         __atomic_store_n(&g_live_stress_run, 1, __ATOMIC_RELEASE);
-        pthread_create(&t, NULL, live_stress_bus, NULL);
+        check_thread(pthread_create(&t, NULL, live_stress_bus, NULL));
+        check_thread(pthread_mutex_lock(&g_live_test_lock));
+        live_wait_for(&g_live_first_frame);
+        check_thread(pthread_mutex_unlock(&g_live_test_lock));
         for (int i = 0; i < n; i++) {
             if (azcm_live_set(argv[3], 0) != 1) bad++;
             bad += ds_owner_subscriptions((int) (cm_find(argv[3]) - g_cm));
             if (azcm_live_set(argv[3], 1) != 1) bad++;
         }
         __atomic_store_n(&g_live_stress_run, 0, __ATOMIC_RELEASE);
-        pthread_join(t, NULL);
+        check_thread(pthread_join(t, NULL));
         int *ov = &az_live_probe[2], *filt = &az_live_probe[3];
         printf("STRESS bad=%d overlap=%d filtered=%d frames=%ld filters=%d state=%d\n", bad, ov ? *ov : -1, filt ? *filt : -1,
                __atomic_load_n(&g_live_stress_frames, __ATOMIC_RELAXED), g_sdk_ff_n, c ? c->state : -1);
@@ -425,7 +571,8 @@ int main(int argc, char **argv) {
         printf("NO CRASH\n");
         return 0;
     }
-    if (argc > 2 && !strcmp(argv[2], "run")) {            /* simulate 95 s of ticks */
+    if (argc > 2 && (!strcmp(argv[2], "run") || !strcmp(argv[2], "settings"))) { /* simulate 95 s of ticks */
+        g_cfg_save_trace.enabled = !strcmp(argv[2], "settings");
         for (g_fake_now = 1; fake_time_within(95000); g_fake_now += 10) community_tick();
         printf("CFGWRITES %ld\n", g_cm_cfg_writes);
         printf("STARTING_EXISTS %d\n", access(CM_STARTING, F_OK) == 0);
@@ -435,6 +582,8 @@ int main(int argc, char **argv) {
         community_tick();             /* the tick after: on_frame's queued log lines */
         g_fake_now += 6000;
         community_tick();            /* past the settings rate limit */
+        if (g_cfg_save_trace.enabled)
+            printf("CFGSAVES %u %ld\n", g_cfg_save_trace.writes, g_cfg_save_trace.shortest_ms);
     }
     return 0;
 }

@@ -224,10 +224,14 @@ int main(int argc, char **argv) {
     CHECK("every reference taken is given back",
           *(int *) (g0.content + MEOW_RC_OFF) == 1 && *(int *) (g_uso + MEOW_RC_OFF) == 1 &&
               atomic_load(&destroyed) == 0);
+    if (ut_fail)
+        return ut_summary(); /* a failed reference contract leaves this fixture destroyed */
     CHECK("the LoadState bracket is balanced", atomic_load(&g_ls_readers[0]) == 0);
     *(int *) (g0.content + MEOW_RC_OFF) = 0; /* on its way out */
     CHECK("a Content whose count reached zero is not resurrected",
           !drum_grid_native(0, &anchor, &beat) && *(int *) (g0.content + MEOW_RC_OFF) == 0);
+    if (ut_fail)
+        return ut_summary();
     *(int *) (g0.content + MEOW_RC_OFF) = 1;
     *(uint32_t *) (g0.content + MEOW_GUARD_OFF) = 0;
     CHECK("a Content without its guard is refused", !drum_grid_native(0, &anchor, &beat) &&

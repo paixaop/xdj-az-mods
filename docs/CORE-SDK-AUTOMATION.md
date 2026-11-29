@@ -3,7 +3,7 @@
 Run host tests, isolated firmware emulation and physical acceptance as separate
 stages. Pair positive checks with a control that would fail if the implementation
 regressed. Identify the firmware, logical deck, source and process for each native
-result.
+result. [Core testing](TESTING.md) covers the common toolchain and full test runner.
 
 ## Loaded command fixtures
 
@@ -64,16 +64,21 @@ SAN=asan bash tests/sdk-completion.sh
 SAN=tsan bash tests/sdk-completion.sh
 ```
 
-The extensions are `sdk-automation.sh`, `sdk-time.sh`, `sdk-command.sh`, `sdk-stored.sh`, `sdk-live.sh`, `sdk-sources.sh`,
-`sdk-native-commands.sh`, `sdk-load.sh`, `sdk-load-lifecycle.sh`, `sdk-vtable.sh`,
-`sdk-hook-install.sh`, `sdk-source-probe.sh`, `sdk-load-probe.sh`, `wave-overview.sh` and `wave-report.sh`.
-`--extensions-only` avoids repeating the foundation when another
-runner already covers it. Every required suite runs even if an earlier suite fails. Each
-log is retained in a fresh directory printed at startup; `--output NEW_DIRECTORY` selects
-it explicitly. Exit 1 means failure; exit 2 means incomplete required coverage. A missing
-suite fails, while exit 77 or a successful script containing a `SKIP` line is incomplete.
-Neither produces `SDK COMPLETION: OK`. The GNU ELF fixtures require Linux; their macOS
-skips cannot establish a full SDK pass.
+[`tests/sdk-completion.sh`](../tests/sdk-completion.sh) lists the required suites, including
+the production C boundary, owner lifetimes, commands, cue persistence, stored and live data,
+native source and load capture, waveform hooks and playlist edits. `--extensions-only` skips
+`sdk-data.sh` when another runner already covers it. Every required suite runs even if an
+earlier suite fails. The runner prints a fresh log directory at startup. Pass
+`--output NEW_DIRECTORY` to choose the directory.
+
+| Exit | Result |
+|---|---|
+| 0 | `SDK COMPLETION: OK`. Every required suite and control ran successfully. |
+| 1 | `SDK COMPLETION: FAILED`. A required suite failed or its script was missing. |
+| 2 | `SDK COMPLETION: INCOMPLETE`. A suite exited 77 or finished successfully with a `SKIP` or compile-only marker. Invalid runner arguments also exit 2, without a completion summary. |
+
+The GNU ELF fixtures require Linux. Use the ARM test container or a compatible Linux host
+to exercise them.
 
 `tests/run-linux.sh` retains the complete existing unit suite and adds the SDK extension suites
 in each plain, ASan/UBSan and TSan pass. It first proves sanitizer readiness. Use
@@ -123,6 +128,20 @@ To compare against a user-owned export, pass `ANLZ_SAMPLE_DIR` containing
 For example, run `ANLZ_SAMPLE_DIR=/path/to/samples SAN=asan bash tests/sdk-stored.sh`.
 The fixtures compare raw fields and window boundaries using the supplied files.
 Keep those inputs and results outside the checkout.
+
+### Playlist edits
+
+Run these suites from the core repository on Linux. Set `SAN=asan` or `SAN=tsan` to
+repeat the host checks under the corresponding sanitizer.
+
+| Command | Checks |
+|---|---|
+| `bash tests/sdk-playlist-order.sh` | snapshot revisions, ordered moves and copies, typed edits, rollback, stale sources, and cross-stick spool application against SQLite |
+| `bash tests/sdk-playlist-message.sh` | native message handoff, editor result ownership and cleanup on unwind |
+
+The fixtures exercise code from the production writer with temporary databases. To check
+native behavior, use a disposable USB library and verify OneLibrary and Device Library
+outcomes separately. See [Library editing](LIBRARY-EDITING.md#how-sdk-edits-reach-the-writer).
 
 ### Standalone checks on the native kernel
 

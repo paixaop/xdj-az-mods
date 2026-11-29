@@ -1,12 +1,19 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include "phrase.h"
 #include <assert.h>
+#include <errno.h>
 #include <pthread.h>
+#include <time.h>
 typedef struct {
     float *features, *probabilities;
     uint32_t features_count, features_columns, probability_count;
     atomic_uint profile_count, cancel_calls;
     unsigned cancel_after;
+    pthread_mutex_t stage_lock;
+    pthread_cond_t stage_ready;
+    pthread_t stage_threads[2];
+    unsigned stage_seen, first_stage;
+    bool concurrent, stage_timed_out;
 } capture;
 static void features(void *user, const float *values, uint32_t count, uint32_t columns) {
     capture *c = user;
@@ -23,10 +30,51 @@ static void probabilities(void *user, const float *values, uint32_t count) {
     assert(c->probabilities);
     memcpy(c->probabilities, values, (size_t)count * sizeof *values);
 }
+static void observe_stage(capture *c, unsigned stage) {
+    assert(!pthread_mutex_lock(&c->stage_lock));
+    unsigned bit = 1u << stage;
+    assert(!(c->stage_seen & bit));
+    if (!c->stage_seen)
+        c->first_stage = stage;
+    c->stage_threads[stage] = pthread_self();
+    c->stage_seen |= bit;
+    assert(!pthread_cond_broadcast(&c->stage_ready));
+    if (c->concurrent && c->stage_seen != 3) {
+        struct timespec deadline;
+        assert(timespec_get(&deadline, TIME_UTC) == TIME_UTC);
+        deadline.tv_sec += 5;
+        while (c->stage_seen != 3) {
+            int rc = pthread_cond_timedwait(&c->stage_ready, &c->stage_lock, &deadline);
+            if (rc == ETIMEDOUT) {
+                c->stage_timed_out = c->stage_seen != 3;
+                break;
+            }
+            assert(!rc);
+        }
+    }
+    assert(!pthread_mutex_unlock(&c->stage_lock));
+}
 static void profile(void *user, const char *stage, double seconds) {
     capture *c = user;
     assert(stage && isfinite(seconds) && seconds >= 0);
     atomic_fetch_add(&c->profile_count, 1);
+    if (!strcmp(stage, "decode_bands_grid"))
+        observe_stage(c, 0);
+    else if (!strcmp(stage, "vocal_decode"))
+        observe_stage(c, 1);
+}
+static void check_stage_execution(capture *c) {
+    assert(c->stage_seen == 3);
+    if (c->concurrent) {
+        assert(!c->stage_timed_out && "concurrent analysis stages must overlap");
+        assert(!pthread_equal(c->stage_threads[0], c->stage_threads[1]));
+    } else {
+        assert(c->first_stage == 0);
+        assert(pthread_equal(c->stage_threads[0], pthread_self()));
+        assert(pthread_equal(c->stage_threads[1], pthread_self()));
+    }
+    assert(!pthread_cond_destroy(&c->stage_ready));
+    assert(!pthread_mutex_destroy(&c->stage_lock));
 }
 static int cancel(void *user) {
     capture *c = user;
@@ -83,7 +131,10 @@ static void same_spectra(Spectra a, Spectra b) {
 static void stage_arrays(const ta_request *request) {
     ta_context *c = calloc(1, sizeof *c);
     c->request = request;
-    assert(!setjmp(c->failure));
+    if (setjmp(c->failure)) {
+        fprintf(stderr, "stage array fixture failed: %s\n", c->error);
+        abort();
+    }
     double parameters[TA_PHRASE_PARAMETER_COUNT];
     ta_model_phrase_parameters(c, parameters);
     Samples baseline = phrase_decode(c, parameters);
@@ -145,7 +196,9 @@ int main(int argc, char **argv) {
     ta_result *reference = NULL;
     capture baseline = {0};
     for (size_t i = 0; i < sizeof modes / sizeof *modes; i++) {
-        capture current = {0};
+        capture current = {.concurrent = modes[i].mode == TA_STAGES_CONCURRENT};
+        assert(!pthread_mutex_init(&current.stage_lock, NULL));
+        assert(!pthread_cond_init(&current.stage_ready, NULL));
         ta_diagnostics diagnostics = {profile, features, probabilities, &current};
         request.execution = &modes[i]; request.diagnostics = &diagnostics;
         ta_result *result = NULL;
@@ -153,6 +206,7 @@ int main(int argc, char **argv) {
         int status = ta_analyze(&request, &result, error, sizeof error);
         if (status) fprintf(stderr, "mode %zu: %s\n", i, error);
         assert(status == TA_OK && current.probability_count > 2160 && atomic_load(&current.profile_count) >= 10);
+        check_stage_execution(&current);
         if (!reference) {
             reference = result;
             baseline.features = current.features; baseline.features_count = current.features_count;
@@ -167,7 +221,8 @@ int main(int argc, char **argv) {
             assert(!memcmp(current.probabilities, baseline.probabilities, (size_t)current.probability_count * sizeof(float)));
             ta_result_free(result); free(current.features); free(current.probabilities);
         }
-        printf("Mode %zu: complete typed results, feature bits and probability bits match\n", i);
+        printf("Mode %zu: %s stages, complete typed results, feature bits and probability bits match\n",
+               i, current.concurrent ? "overlapping" : "ordered");
         fflush(stdout);
     }
     request.diagnostics = NULL;

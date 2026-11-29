@@ -2,6 +2,7 @@
 """Extract unchanged production spool functions for the Linux source fixture."""
 from pathlib import Path
 import re
+import sys
 
 def definition(path, pattern):
     source = path.read_text()
@@ -24,6 +25,7 @@ a = text.index('static const char *const LS_TABLES[]')
 b = text.index('static const char *(*g_sq_db_filename)', a)
 emit(source, text, a, b)
 definition(source, r'^static void ls_source_hint\(')
-a = text.index('#define LS_SPOOL_CAP')
-b = text.index('static int ls_apply_file', a)
-emit(source, text, a, b)
+if '--prefix-only' not in sys.argv:
+    apply = source.with_name('library_spool_apply.c')
+    contents = apply.read_text()
+    emit(apply, contents, 0, len(contents))

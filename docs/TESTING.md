@@ -21,7 +21,8 @@ the case where it must not.
 |---|---|---|---|
 | Reproduce a release byte for byte | `verify.sh` | your computer | Docker, an official release ([BUILDING.md](../BUILDING.md)) |
 | Unit tests | `tests/run.sh`, `tests/unit/` | your computer and the build container | a C compiler, perl, python3, Docker, the asset headers |
-| Unit tests, all three passes (plain, ASan+UBSan, TSan) | `tests/run-linux.sh` | the test container | Docker; builds `azmod-build:18.04` and `azmod-test:18.04` when missing |
+| Unit and SDK integration tests, all three passes (plain, ASan+UBSan, TSan) | `tests/run-linux.sh` | the test container | Docker, Python 3 and the asset headers. The runner builds missing images. |
+| SDK integration tests | [SDK integration tests](CORE-SDK-AUTOMATION.md) | Linux host, emulator or deck | see the linked guide for the inputs needed at each stage |
 | Fuzz harnesses of the parsers that read untrusted input | `tools/fuzz/` | corpus replay inside the unit tests; libFuzzer in the test container | as the unit tests |
 | Stem lane self-check | `src/azmod/test/lanetest.c` | your computer | a C compiler |
 | Community Mods host tests | `src/azmod/test/community/` | the build container | Docker, `azmod-build:18.04`, the asset headers |
@@ -58,15 +59,13 @@ step.
 
 ### The unit tests
 
-`tests/unit/` holds the unit tests of the mods' logic: 86 suites in `tests/unit/run.sh`,
-with about 320 controls. They cover settings parsing and migration, the Mod Menu (every
-screen drawn and compared with recorded output), the Community Mods screens, the community
-mod services, the panel bus path (a seeded frame stream replayed against a recorded trace),
-the drum roll, the stem loader, the library spool and `export.pdb` sync, EP147 object
-lifetimes, thread hand-offs, hook installation, log caps, and lints that keep the code inside
-its own rules (no `fork`, no blocking calls on EP147's threads, every file descriptor
-close-on-exec, every log capped). Production functions are extracted from the sources by
-text at run time, never copied, so a suite cannot test a stale duplicate.
+`tests/unit/run.sh` lists the unit suites and their controls. They cover settings parsing
+and migration, recorded Mod Menu rendering, Community Mods screens and services, panel
+bus input, drum rolls, stem loading, the library spool and `export.pdb` sync, EP147 object
+lifetimes, thread hand-offs, hook installation and log caps. Lints check rules such as
+keeping blocking calls off EP147's threads and making file descriptors close-on-exec.
+The suites compile production files directly or extract functions from the current source
+at run time.
 
 Each suite is rebuilt against deliberately broken variants of the code, its **controls**,
 and each control must fail: a passing control fails the whole run.
@@ -101,8 +100,9 @@ The run ends with one line:
 | Line | Meaning |
 |---|---|
 | `UNIT TESTS: OK` | every suite passed and every control failed as required |
-| `UNIT TESTS: OK WITH n SKIPPED` | everything that ran passed or failed as required; the `SKIP` lines did not run |
+| `UNIT TESTS: OK WITH n SKIPPED` | everything that ran passed or failed as required, with the missing checks listed as `SKIP` |
 | `UNIT TESTS: FAILED` | with the count of failed suites, controls that passed, and skips |
+| `UNIT TESTS (compile only): OK` | the listed programs and controls built successfully. Run the behavioral pass to test them. |
 
 A `SKIP` is never a pass. It names what did not run and why: a suite that needs Linux (run
 on an arm64 Linux host, or `tests/run-linux.sh`), a tool that is not installed, or an input
@@ -135,10 +135,15 @@ From the repository root, after `tools/extract-assets.py`, on any host with Dock
 tests/run-linux.sh
 ```
 
-It runs `tests/run.sh` three times in `azmod-test:18.04`, rebuilding the image when it lacks
-a pinned tool (clang-format 21.1.8, clang-10 with libFuzzer, clang-tidy-10, cppcheck 1.82).
-`AZ_TEST_IMAGE` names another tag. Every pass runs even when an earlier one fails; the run
-ends with each pass's `UNIT TESTS` line and exits nonzero if any pass failed.
+The runner checks [sanitizer readiness](CORE-SDK-AUTOMATION.md#sanitizer-readiness-is-a-separate-result)
+before starting the full suites. `tests/run-linux.sh --preflight-only` runs those checks
+without asset headers. A readiness failure or unavailable sanitizer stops the full run.
+
+After preflight, the runner runs the unit suites, SDK completion extensions and native
+fixtures in `azmod-test:18.04`. It rebuilds the image when a pinned tool is missing
+(clang-format 21.1.8, clang-10 with libFuzzer, clang-tidy-10, cppcheck 1.82).
+`AZ_TEST_IMAGE` selects the tag. All three passes run after preflight, and a required
+suite failure or incomplete SDK completion makes the runner exit nonzero.
 
 Each sanitizer pass has its own controls: planted bugs (a heap overflow and a signed
 overflow under ASan and UBSan, a data race and earlier races put back under TSan) must each
@@ -212,12 +217,17 @@ It prints one `PASS` or `FAIL` line per case, then `passed N failed M`, and exit
 if any case failed.
 
 The firmware tag has an independent oracle, `tagoracle.py`, which recomputes the tag from
-the harness binary's ELF segments. The build container has no Python, so `run.sh` leaves a
-copy of the harness at `src/azmod/test/community/.harness.bin`; run the oracle on the host
-and compare its output with the `tag` line `run.sh` printed:
+the harness binary's ELF segments. Mount a writable directory outside the checkout and
+use `CM_HARNESS_OUT` to retain the exact harness. Compare the oracle output with the
+`tag` line from the same run.
 
 ```sh
-python3 src/azmod/test/community/tagoracle.py src/azmod/test/community/.harness.bin
+mkdir -p "$PWD/../temp"
+community_output=$(mktemp -d "$PWD/../temp/community-tests.XXXXXX")
+docker run --rm --platform=linux/arm64 -v "$PWD/src":/g:ro -w /g \
+  -v "$community_output":/results -e CM_HARNESS_OUT=/results/harness.bin \
+  azmod-build:18.04 bash azmod/test/community/run.sh
+python3 src/azmod/test/community/tagoracle.py "$community_output/harness.bin"
 ```
 
 ## 3. Deck script tests

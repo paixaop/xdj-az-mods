@@ -114,7 +114,7 @@
 #   azmod.json   a community mod's manifest: every refusal by name, the values, the firmware list
 #                (guest/azmod/community.c cm_json_*)
 #   spool write  the cross-stick copy's spool lands whole or not at all, also on a full stick
-#                (library_edits.c cp_spool_write)
+#                (playlist_copy_worker.c cp_spool_write)
 #   spool apply  a stick's library spool: applied whole or not at all, only the allowed statements,
 #                and pass 2 runs exactly what pass 1 checked (library_edits.c ls_apply_buf)
 #   cpspool      a playlist pasted onto another stick keeps every entry, repeats included;
@@ -588,7 +588,10 @@ suite() {
     echo
 }
 
-# control <label> <binary> [args...] : must exit nonzero
+# control [--assertion <failure line> | --diagnostic <status> <line expression>] <label> <binary> [args...]
+# A behavioral failure is exit 1 or an assertion abort with its C assertion diagnostic.
+# A CHECK-based control with --assertion must exit 1 and name the intended failing case.
+# The diagnostic status may name a memory fault when the fixture reports its active case.
 # <binary> is a program (path or PATH name) or a shell function of this script (hooktest,
 # alttest, azrs_log_test, ...): a function is called, never exec'd (exec of a function name is
 # "command not found", exit 127, which would read as a control that failed). A control that
@@ -597,12 +600,21 @@ control() {
     [ -z "$SAN" ] || return 0 # the plain pass runs the controls (see "sanitizer passes")
     [ -z "$COVERAGE" ] || return 0 # and only the plain pass (see "coverage pass")
     [ -z "$COMPILE_ONLY" ] || return 0 # built above, never run (see "compile-only pass")
+    local expected= required=1 matcher=-Fx log="$OUT/control.log" rc=0 fn=0
+    case "$1" in
+        --assertion) expected=$2; shift 2 ;;
+        --diagnostic) required=$2; expected=$3; matcher=-Ex; shift 3 ;;
+    esac
     local label=$1 bin=$2; shift 2
-    local log="$OUT/control.log" rc=0 fn=0
     if declare -F "$bin" >/dev/null; then
         fn=1
     elif { [[ $bin == */* ]] && [ ! -x "$bin" ]; } || { [[ $bin != */* ]] && ! command -v "$bin" >/dev/null 2>&1; }; then
-        skip "CONTROL NOT RUN (not counted as caught)  $label: $bin is not built on this host"
+        if [ -n "$expected" ]; then
+            echo "BROKEN TEST: required control $label cannot run: $bin is not executable"
+            broken_controls=$((broken_controls + 1))
+        else
+            skip "CONTROL NOT RUN (not counted as caught)  $label: $bin is not built on this host"
+        fi
         return
     fi
     # a control is expected to crash: no core file (it would land in the working directory)
@@ -611,16 +623,44 @@ control() {
     else
         ( ulimit -c 0; exec "$bin" "$@" ) > "$log" 2>&1 || rc=$?
     fi
+    if [ -n "$expected" ]; then
+        local status_matches=0
+        if [ "$required" = memory-fault ]; then
+            if [ "$rc" -eq "$((128 + $(kill -l BUS)))" ] || [ "$rc" -eq "$((128 + $(kill -l SEGV)))" ]; then
+                status_matches=1
+            fi
+        elif [ "$rc" -eq "$required" ]; then
+            status_matches=1
+        fi
+        if [ "$status_matches" = 1 ] && grep "$matcher" -q -- "$expected" "$log"; then
+            echo "CONTROL FAILED AS REQUIRED  $label (exit $rc)"
+            grep "$matcher" -m1 -- "$expected" "$log" | sed 's/^/      /'
+        else
+            echo "BROKEN TEST: $label (exit $rc; expected $required and '$expected')"
+            tail -5 "$log" | sed 's/^/      /'
+            broken_controls=$((broken_controls + 1))
+        fi
+        return
+    fi
     if [ "$rc" -eq 126 ] || [ "$rc" -eq 127 ]; then
         skip "CONTROL NOT RUN (not counted as caught)  $label: exit $rc: a command it needs was not found or not executable"
         tail -3 "$log" | sed 's/^/      /'
-    elif [ "$rc" -ne 0 ]; then
+    elif [ "$rc" -eq 1 ] || { [ "$rc" -eq 134 ] && grep -qE '(^Assertion failed:|[Aa]ssertion .+ failed\.)' "$log"; }; then
         echo "CONTROL FAILED AS REQUIRED  $label ($(grep -c '^FAIL' "$log" || true) cases failed; exit $rc)"
         grep '^FAIL' "$log" | head -4 | sed 's/^/      /' || true   # a control that crashed has no FAIL lines
-    else
+    elif [ "$rc" -eq 0 ]; then
         echo "BROKEN TEST: control PASSED  $label: the suite cannot detect this bug"
         broken_controls=$((broken_controls + 1))
+    else
+        echo "BROKEN TEST: $label (exit $rc without a behavioral failure)"
+        tail -5 "$log" | sed 's/^/      /'
+        broken_controls=$((broken_controls + 1))
     fi
+}
+
+control_fault() {
+    local case_name=$1 label=$2; shift 2
+    control --diagnostic memory-fault "CONTROL FAULT: $case_name" "$label" env AZ_TEST_FAULT_WITNESS=1 "$@"
 }
 
 # ---------------------------------------------------------------- the sanitizer's own controls
@@ -641,6 +681,23 @@ san_control() {
         broken_controls=$((broken_controls + 1))
     fi
 }
+
+# The plain pass also builds TSan variants of specific concurrent fixtures. A
+# runtime startup failure or a fixture assertion cannot establish a data race.
+tsan_control() {
+    [ -z "$SAN$COVERAGE$COMPILE_ONLY" ] || return 0
+    local label=$1 log="$OUT/tsan-control.log" rc=0
+    shift
+    TSAN_OPTIONS=halt_on_error=1:exitcode=86 "$@" > "$log" 2>&1 || rc=$?
+    if [ "$rc" = 86 ] && grep -q '^WARNING: ThreadSanitizer: data race' "$log"; then
+        echo "CONTROL FAILED AS REQUIRED  $label (ThreadSanitizer: data race)"
+    else
+        echo "BROKEN TEST: $label: expected a ThreadSanitizer data race, got exit $rc"
+        sed -n '1,8p' "$log"
+        broken_controls=$((broken_controls + 1))
+    fi
+}
+
 if [ -n "$SAN" ]; then
     mkdir -p "$OUT/sanplant"
     $CC "${CFLAGS[@]}" -pthread -o "$OUT/sanplant/t" $T/sanplant_test.c
@@ -2038,9 +2095,9 @@ for v in real ctl-noclear ctl-nodebounce ctl-nomirror ctl-nomount ctl-media0; do
 done
 suite "pdb_stock" "$d/real"
 # ---------------------------------------------------------------- the spool's write on the target stick
-# cp_spool_write (library_edits.c): whole or not at all, also on a full stick (cpwrite_test.c)
+# cp_spool_write: whole or not at all, also on a full stick (cpwrite_test.c)
 d="$OUT/cpwrite"; mkdir -p "$d"
-extract guest/azmod/library_edits.c '^static int cp_spool_write\(' > "$d/real.inc"
+extract guest/azmod/playlist_copy_worker.c '^static int cp_spool_write\(' > "$d/real.inc"
 grep -q 'rename(tmp, path)' "$d/real.inc" || { echo "extraction of cp_spool_write failed"; exit 2; }
 # control: the write's results ignored (the old code: a short spool renamed into place)
 mutate "$d/real.inc" "$d/ctl-unchecked.inc" 's/if \(!ok \|\| rename\(tmp, path\) != 0\)/if (rename(tmp, path) != 0)/'
@@ -2185,7 +2242,7 @@ extract_lsapply() { # $1 = library_edits.c variant
     extract guest/azmod/library_db.c '^static int lp_exec\(void \*conn, const char \*sql, FILE \*lg\) \{'
     extract "$1" '^static const char \*const LS_TABLES\[\]'
     extract "$1" '^static void ls_source_hint\('
-    sed -n '/^#define LS_SPOOL_CAP /,/^static int ls_apply_file/{ /^static int ls_apply_file/!p; }' "$1"
+    cat guest/azmod/library_spool_apply.c
 }
 extract_lsapply guest/azmod/library_edits.c > "$d/real.inc"
 grep -q 'static int ls_allowed' "$d/real.inc" && grep -q 'ls_pdb_sync(s->conn, s->path, s->hint, s->log);' "$d/real.inc" &&
@@ -4593,7 +4650,7 @@ control "jog stems: strip, an unknown queue taken as deck 2" "$OUT/jogstems/ctl-
 control "jog stems: strip, EP147's 1200 columns sent (145 pieces)" "$OUT/jogstems/ctl-stripfull"
 control "icon wait: a queued decode not pending (placeholder flash)" "$OUT/iconwait/ctl-nowait"
 control "icon wait: a decode that never finishes leaves the tile empty" "$OUT/iconwait/ctl-forever"
-control "draw: 32-bit clip, unclamped mod values"            "$OUT/draw/ctl"
+control_fault "draw bounds at the integer limits" "draw: 32-bit clip, unclamped mod values" "$OUT/draw/ctl"
 control "draw: text_width asks the face for any px"            "$OUT/draw/ctl-tw"
 control "catalog: the old caps (16 repositories, 64 mods, 96 controls)" "$OUT/cmcat/ctl-oldcaps"
 control "catalog: mods past the array dropped uncounted"   "$OUT/cmcat/ctl-nocount"
@@ -4717,8 +4774,10 @@ control "sdk: a second confirm overwrites the open one"             "$OUT/sdk/ct
 control "sdk: UI queue producers not serialized"                    "$OUT/sdk/ctl-nocas"
 control "sdk: thread_start takes any entry point"                   "$OUT/sdk/ctl-anyfn"
 control "sdk: unknown pad modes guessed as HOT CUE"                 "$OUT/sdk/ctl-guess"
-control "meowgrid: grid used without a reference"                  "$OUT/meowgrid/ctl-noref" 1.0
-control "meowgrid: a dying grid taken back (count 0 acquired)"      "$OUT/meowgrid/ctl-resurrect" 1.0
+control --assertion 'FAIL  meowgrid: every reference taken is given back' \
+    "meowgrid: grid used without a reference" "$OUT/meowgrid/ctl-noref" 1.0
+control --assertion 'FAIL  meowgrid: a Content whose count reached zero is not resurrected' \
+    "meowgrid: a dying grid taken back (count 0 acquired)" "$OUT/meowgrid/ctl-resurrect" 1.0
 control "meowgrid: the last release destroys nothing"               "$OUT/meowgrid/ctl-nodestroy" 1.0
 control "meowgrid: LoadState teardown does not wait for readers"   "$OUT/meowgrid/ctl-nowait" 1.0
 # readers is built on Linux only: off Linux its binaries do not exist, and a missing binary
@@ -4752,7 +4811,7 @@ control "drum tile 7: tile 7 left blank while armed"              "$OUT/drumtile
 control "Stem FX tiles: grown on every call"                     "$OUT/sfxtile/ctl-regrow"
 control "Stem FX tiles: any array taken as grown"               "$OUT/sfxtile/ctl-taken"
 control "Stem FX tiles: one image for every effect"             "$OUT/sfxtile/ctl-nofx"
-control "Stem FX tiles: any count accepted"                     "$OUT/sfxtile/ctl-norange"
+control --diagnostic 1 'FAIL .+ count 300 accepted' "Stem FX tiles: any count accepted" "$OUT/sfxtile/ctl-norange"
 control "drum tile 7: HOLD on not shown"                          "$OUT/drumtile7/ctl-nohold"
 control "drum tile 7: one deck's HOLD shown on every grid"        "$OUT/drumtile7/ctl-onedeck"
 control "drum tile 7: the component's vtable not checked"         "$OUT/drumtile7/ctl-novt"
@@ -4785,7 +4844,7 @@ control "feed lock: the own timer runs the original while locked" "$OUT/feedlock
 control "feed lock: a stopped feed never dropped" "$OUT/feedlock/ctl-noidle"
 control "feed lock: no own-timer fallback without frames" "$OUT/feedlock/ctl-nofallback"
 if [ "${FL_TSAN:-0}" = 1 ]; then
-    control "feed lock: a cross-thread switch read plainly (ThreadSanitizer)" env TSAN_OPTIONS=halt_on_error=1 "$OUT/feedlock/tsan-ctl-plain"
+    tsan_control "feed lock: a cross-thread switch read plainly" "$OUT/feedlock/tsan-ctl-plain"
 fi
 control "wave identity: an unknown deck taken as deck 0"           "$OUT/wavezoom/ctl-deck0"
 control "wave identity: one zoom model per color mode for all decks" "$OUT/wavezoom/ctl-onekey"
@@ -4882,14 +4941,14 @@ control "remote stems scan: the loop scans while the feature is off" "$OUT/rssca
 control "remote stems scan: the loop never scans" "$OUT/rsscan/ctl-noscan" "$OUT/rsscan/scratch-ctl-noscan"
 control "remote stems scan: run from the stem-marks worker" rsscan_home "$OUT/rsscan/ctl-guest"
 if [ "$RSS_TSAN" = 1 ]; then
-control "remote stems scan: a plain flag between the threads (TSan race)" env TSAN_OPTIONS=halt_on_error=1 "$OUT/rsscan/tsan-ctl-plain" "$OUT/rsscan/scratch-ctl-plain"
+    tsan_control "remote stems scan: a plain flag between the threads" "$OUT/rsscan/tsan-ctl-plain" "$OUT/rsscan/scratch-ctl-plain"
 fi
 control "touch guard: a failed read passed through" "$OUT/touchguard/ctl-noguard"
 control "touch guard: every descriptor's failed read rewritten" "$OUT/touchguard/ctl-everyfd"
 control "touch guard: a closed descriptor stays tracked" "$OUT/touchguard/ctl-noforget"
 control "touch guard: a longer path counted as the reader" "$OUT/touchguard/ctl-prefix"
 if [ "$TG_TSAN" = 1 ]; then
-control "touch guard: a plain table between the threads (TSan race)" env TSAN_OPTIONS=halt_on_error=1 "$OUT/touchguard/tsan-ctl-plain"
+    tsan_control "touch guard: a plain table between the threads" "$OUT/touchguard/tsan-ctl-plain"
 fi
 control "save logs request: written in place" "$OUT/savelogs/ctl-inplace" "$OUT/savelogs/scratch-ctl-inplace"
 control "save logs request: an earlier press's result taken as this one's" "$OUT/savelogs/ctl-anyid" "$OUT/savelogs/scratch-ctl-anyid"
@@ -4904,14 +4963,22 @@ control "azmod.json: a repeated key accepted"   "$OUT/cmjson/ctl-repeat"
 control "azmod.json: a nested object accepted"  "$OUT/cmjson/ctl-nested"
 control "azmod.json: a repeat past the 48th key unseen" "$OUT/cmjson/ctl-many"
 control "spool write: a short spool renamed into place" "$OUT/cpwrite/ctl-unchecked" "$OUT/cpwrite/scratch-ctl"
-control "spool apply: any statement allowed" "$OUT/lsapply/ctl-anystmt" "$OUT/lsapply/scratch-ctl-anystmt"
-control "spool apply: a table taken by its name's prefix" "$OUT/lsapply/ctl-prefix" "$OUT/lsapply/scratch-ctl-prefix"
-control "spool apply: a second statement after ';' allowed" "$OUT/lsapply/ctl-inner" "$OUT/lsapply/scratch-ctl-inner"
-control "spool apply: a failed spool commits what ran" "$OUT/lsapply/ctl-commit" "$OUT/lsapply/scratch-ctl-commit"
-control "spool apply: applied without a backup" "$OUT/lsapply/ctl-nobackup" "$OUT/lsapply/scratch-ctl-nobackup"
-control "spool apply: the trailing-blank trim ends pass 2 early" "$OUT/lsapply/ctl-trimnul" "$OUT/lsapply/scratch-ctl-trimnul"
-control "spool apply: a 0x01 inside a line runs a statement pass 1 never saw" "$OUT/lsapply/ctl-mark" "$OUT/lsapply/scratch-ctl-mark"
-control "spool apply: a NUL byte accepted, the rest of the file dropped" "$OUT/lsapply/ctl-nul" "$OUT/lsapply/scratch-ctl-nul"
+spool_control() {
+    local variant=$1 assertion=$2; shift 2
+    control --assertion "FAIL  spool apply: $assertion" "spool apply: $1" \
+        "$OUT/lsapply/ctl-$variant" "$OUT/lsapply/scratch-ctl-$variant"
+}
+spool_control anystmt 'DELETE: rejected, nothing written' 'any statement allowed'
+spool_control prefix 'a table whose name only starts like an allowed one: rejected' "a table taken by its name's prefix"
+spool_control inner "a second statement after ';' on the line: rejected" "a second statement after ';' allowed"
+spool_control commit 'a statement that fails: everything rolled back, .failed, lists not re-read' 'a failed spool commits what ran'
+spool_control nobackup 'no backup of the library: nothing applied, .failed' 'applied without a backup'
+spool_control trimnul 'a line with trailing spaces or CRLF does not end the spool: every line after it is applied' \
+    'the trailing-blank trim ends pass 2 early'
+spool_control mark "a 0x01 byte inside an allowed line (pass 2's line mark): rejected, the DELETE behind it never runs" \
+    'a 0x01 inside a line runs a statement pass 1 never saw'
+spool_control nul 'a NUL byte (both passes would stop there, the rest unchecked and dropped): rejected' \
+    'a NUL byte accepted, the rest of the file dropped'
 control "cross-stick spool: a new list deduplicated (a repeated track dropped)" "$OUT/cpspool/ctl-dedupe"
 control "cross-stick spool: a control byte in a title copied into the spool" "$OUT/cpspool/ctl-ctlbyte"
 control "cross-stick folder copy: every row hung under the new folder" "$OUT/cpspool/fd-ctl-flat"
@@ -4933,7 +5000,7 @@ control "export.pdb sync: a missing export.pdb not put back"       "$OUT/pdbsync
 control "export.pdb sync: the free list not rebuilt after a shrink" "$OUT/pdbsync2/ctl-freelist"
 control "export.pdb sync: a surplus page left with 0 slots"         "$OUT/pdbsync2/ctl-tomb0"
 if [ "$PT_TSAN" = 1 ]; then
-control "export.pdb sync: two sticks at once without the lock (TSan race)" env TSAN_OPTIONS=halt_on_error=1 "$OUT/pdbthreads/tsan-ctl-nolock" 10
+    tsan_control "export.pdb sync: two sticks at once without the lock" "$OUT/pdbthreads/tsan-ctl-nolock" 10
 fi
 control "utf8 cut: names cut byte-wise"                           "$OUT/utf8cut/ctl-bytewise"
 control "drumroll: format code ignored"                 "$OUT/drum/ctl-tag" "$OUT/drum/scratch"
@@ -5038,12 +5105,13 @@ control "drag handoff: GRAB opens over an untaken end (lost)"    "$OUT/draghando
 control "drag handoff: no generation (stale frame ends new drag)" "$OUT/draghandoff/ctl-nogen" 20000
 control "drag handoff: local end always wins (both act)"         "$OUT/draghandoff/ctl-localany" 20000
 if [ "$DH_TSAN" = 1 ]; then
-control "drag handoff: record written after full (TSan race)"   env TSAN_OPTIONS=halt_on_error=1 "$OUT/draghandoff/tsan-ctl-early" 50000
+    tsan_control "drag handoff: record written after full" "$OUT/draghandoff/tsan-ctl-early" 50000
 fi
 control "busthread-lint: drag_cancel() back in read()"           bash $T/busthread-lint.sh "$OUT/draghandoff/bi-ctl.c"
 control "cmlayout-golden: the header divider one pixel taller"  env CC="$CC" bash $T/cmlayout-golden.sh "$CG" "$OUT/cmlayout/ctlout"
 control "busread-trace: the watchdog threshold moved"          bash $T/busread-trace.sh "$BT" "$OUT/bustrace/ctlout"
-control "busread-trace: mixer frames without a CRC reach filters" bash $T/busread-trace.sh "$BU" "$OUT/bustrace/ctlcrcout"
+control --diagnostic 3 'busread-trace: [1-9][0-9]* mixer frames without a CRC reached community filters' \
+    "busread-trace: mixer frames without a CRC reach filters" bash $T/busread-trace.sh "$BU" "$OUT/bustrace/ctlcrcout"
 control "ssh approve: Cancel approves the key too"                "$OUT/sshapprove/ctl1"
 control "ssh approve: the question interrupts a loaded deck"        "$OUT/sshapprove/ctl2"
 control "ssh approve: a canceled key is asked about on every tick" "$OUT/sshapprove/ctl3"
@@ -5059,7 +5127,8 @@ control "sdk drawing: LONG repeats for one press"               "$OUT/sdkdraw/ct
 control "sdk drawing: a drag still sends LONG"                  "$OUT/sdkdraw/ctl-draglong/t"
 control "sdk drawing: drops miscounted"                         "$OUT/sdkdraw/ctl-drop/t"
 control "sdk drawing: xwin_show forces a size it was not given"  "$OUT/sdkdraw/ctl-xwinsize/t"
-control "sdk drawing: blend clips in 32 bits (wraps near INT_MAX)" "$OUT/sdkdraw/ctl-blendwrap/t"
+control_fault "SDK blend bounds at the integer limits" \
+    "sdk drawing: blend clips in 32 bits (wraps near INT_MAX)" "$OUT/sdkdraw/ctl-blendwrap/t"
 control "sdk drawing: xwin_show admits a window the mod did not launch" "$OUT/sdkdraw/ctl-xwinowned/t"
 control "bright grid: the old rule brightens the ruler background" "$OUT/brightgrid/ctl-oldrule/t"
 control "bright grid: the ticks rounded differently from before"  "$OUT/brightgrid/ctl-ticks/t"
@@ -5082,7 +5151,7 @@ control "clock timer: an add while running only sets"          "$OUT/clocktimer/
 control "clock timer: the duration is not capped"              "$OUT/clocktimer/ctl-nocap" 2000
 control "clock timer: a button's hit rect is one px too big"   "$OUT/clocktimer/ctl-edge" 2000
 if [ "$CT_TSAN" = 1 ]; then
-control "clock timer: a plain store of the deadline (TSan race)" env TSAN_OPTIONS=halt_on_error=1 "$OUT/clocktimer/tsan-ctl-plain" 200000
+    tsan_control "clock timer: a plain store of the deadline" "$OUT/clocktimer/tsan-ctl-plain" 200000
 fi
 control "font size: any FontManager gets the saved size"        "$OUT/fontsize/ctl-anyctor"
 control "font size: a refused size is saved"                     "$OUT/fontsize/ctl-badsize"
@@ -5101,7 +5170,8 @@ control "camelot text: major and minor letters swapped"     "$OUT/camelot/ctl-su
 control "camelot text: the table indexed by the pitch class" "$OUT/camelot/ctl-index"
 control "streaming key: no self-test after the row changes"       "$OUT/skey/ctl-retest"
 control "hot cues: the PCOB lists win over the colored PCO2 list"  "$OUT/hcanlz/ctl-nopco2"
-control "hot cues: a section longer than the file is read"        "$OUT/hcanlz/ctl-seclen"
+control_fault "hot-cue section exceeds the fixture file length" \
+    "hot cues: a section longer than the file is read" "$OUT/hcanlz/ctl-seclen"
 control "hot cues: an entry longer than its section is read"      "$OUT/hcanlz/ctl-entrylen"
 control "hot cues: the color is read before the comment"          "$OUT/hcanlz/ctl-comment"
 control "hot cues: a cue past the track's end is drawn"           "$OUT/hcanlz/ctl-pastend"
@@ -5146,7 +5216,7 @@ control "stem fx: no fade back in after the release"          "$OUT/stemfx/ctl-n
 control "stem fx: an echo from the press cuts at the press"     "$OUT/stemfx/ctl-cutatpress"
 control "stem fx: an echo of the phrase repeats older audio"   "$OUT/stemfx/ctl-phraseall"
 if [ "$SFX_TSAN" = 1 ]; then
-control "stem fx: a plain field between the threads (TSan race)" env TSAN_OPTIONS=halt_on_error=1 "$OUT/stemfx/tsan-ctl-plain"
+    tsan_control "stem fx: a plain field between the threads" "$OUT/stemfx/tsan-ctl-plain"
 fi
 control "stem fx pads: tap and hold swapped"                  "$OUT/sfxpads/ctl-holdflip"
 control "stem fx pads: release sent to the deck shown now"    "$OUT/sfxpads/ctl-curdeck"

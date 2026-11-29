@@ -9,6 +9,7 @@
  * And the PASTE router's "onto itself" test (pl_paste_is_self, from playlist_actions.c):
  * the same id on the other stick is a different row. */
 #include <sqlite3.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>

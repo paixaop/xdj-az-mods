@@ -1664,6 +1664,11 @@ static const az_library_v1 g_sdk_library = {
     .playlist_order = sdk_playlist_order,
     .playlist_move = sdk_playlist_move,
     .playlist_move_status = sdk_playlist_move_status,
+    .playlist_copy = sdk_playlist_copy,
+    .playlist_copy_status = sdk_playlist_copy_status,
+    .playlist_children = sdk_playlist_children,
+    .playlist_edit = sdk_playlist_edit,
+    .playlist_edit_status = sdk_playlist_edit_status,
 #endif
 };
 static const az_library_v1 *sdk_library_service(uint32_t abi) {

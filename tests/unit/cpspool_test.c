@@ -7,6 +7,7 @@
  *     while a track it lacks is appended;
  *   - each track's content row exists once on the target. */
 #include <sqlite3.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,21 +20,7 @@
 static long long drag_now_ms(void) { return 123456; }
 #include CP_INC
 
-static const char *SCHEMA =
-    "CREATE TABLE artist(artist_id INTEGER PRIMARY KEY, name TEXT);"
-    "CREATE TABLE genre(genre_id INTEGER PRIMARY KEY, name TEXT);"
-    "CREATE TABLE label(label_id INTEGER PRIMARY KEY, name TEXT);"
-    "CREATE TABLE key(key_id INTEGER PRIMARY KEY, name TEXT);"
-    "CREATE TABLE image(image_id INTEGER PRIMARY KEY, path TEXT);"
-    "CREATE TABLE album(album_id INTEGER PRIMARY KEY, name TEXT, artist_id, image_id, isComplation);"
-    "CREATE TABLE content(content_id INTEGER PRIMARY KEY, title,titleForSearch,subtitle,bpmx100,length,"
-    "trackNo,discNo,artist_id_artist,artist_id_remixer,artist_id_originalArtist,artist_id_composer,"
-    "artist_id_lyricist,album_id,genre_id,label_id,key_id,color_id,image_id,djComment,rating,releaseYear,"
-    "releaseDate,dateCreated,dateAdded,path,fileName,fileSize,fileType,bitrate,bitDepth,samplingRate,isrc,"
-    "isHotCueAutoLoadOn,analysisDataFilePath,analysedBits,masterDbId,masterContentId,contentLink);"
-    "CREATE TABLE playlist(playlist_id INTEGER PRIMARY KEY, sequenceNo, name, image_id, attribute,"
-    " playlist_id_parent);"
-    "CREATE TABLE playlist_content(playlist_id, content_id, sequenceNo);";
+#include "cpspool_schema.h"
 
 static void trk(struct cp_trk *t, const char *path, const char *title) {
     memset(t, 0, sizeof *t);
@@ -45,7 +32,7 @@ static void trk(struct cp_trk *t, const char *path, const char *title) {
 }
 static sqlite3 *fresh(void) {
     sqlite3 *db = 0;
-    if (sqlite3_open(":memory:", &db) != SQLITE_OK || sqlite3_exec(db, SCHEMA, 0, 0, 0) != SQLITE_OK) exit(2);
+    if (sqlite3_open(":memory:", &db) != SQLITE_OK || sqlite3_exec(db, COPY_SCHEMA, 0, 0, 0) != SQLITE_OK) exit(2);
     return db;
 }
 static int apply(sqlite3 *db) {

@@ -61,9 +61,15 @@ exec docker run --rm --platform=linux/arm64 --security-opt seccomp=unconfined \
         rc=0; sum=()
         for p in plain asan tsan; do
             log=$(mktemp); s=; [ "$p" = plain ] || s=$p; t0=$SECONDS
-            SAN=$s bash tests/run.sh 2>&1 | tee "$log"
+            AZ_COMPILE_ONLY= SAN=$s bash tests/run.sh 2>&1 | tee "$log"
             st=${PIPESTATUS[0]}; [ "$st" -eq 0 ] || rc=1
             line=$(grep "^UNIT TESTS" "$log" | tail -1 || true)
+            expected="UNIT TESTS: OK "
+            [ -z "$s" ] || expected="UNIT TESTS ($s): OK "
+            if [ "$st" -eq 0 ] && [[ "$line" != "$expected"* ]]; then
+                echo "UNIT TESTS: no behavioral success for $p"
+                rc=1
+            fi
             sum+=("$p ($((SECONDS - t0)) s, exit $st): ${line:-no UNIT TESTS line}"); rm -f "$log"
             sdk_log=$(mktemp); sdk_t0=$SECONDS
             SAN=$s bash tests/sdk-completion.sh --extensions-only 2>&1 | tee "$sdk_log"

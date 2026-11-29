@@ -13,6 +13,7 @@
 #define _GNU_SOURCE /* RTLD_DEFAULT (glibc) */
 #include <dlfcn.h>
 #include <sqlite3.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>

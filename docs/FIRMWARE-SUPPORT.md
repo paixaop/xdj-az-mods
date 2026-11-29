@@ -151,7 +151,8 @@ It guarantees:
   address does not establish its ABI, ownership or safe installation.
 
 Run `python3 tests/unit/ep147_addrgen_test.py` for the two-firmware generation and
-rejection regressions. These require the stock ELFs and are separate from asset-free tests.
+rejection regressions. If the stock ELFs are outside `../anchor/firmware/`, set
+`EP147_FIRMWARE_DIR` to their directory. These checks skip when the two inputs are missing.
 
 To add or change an address, open an issue or pull request with the value for **every**
 supported build and the evidence for each, in the form of the basis comments

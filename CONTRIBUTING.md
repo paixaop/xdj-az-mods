@@ -2,7 +2,7 @@
 
 Bug reports, ideas and pull requests go through this repository's issues and pull
 requests. Add-ons that leave the official mods unchanged fit better as Community Mods: the
-[AZ-MODS SDK](https://github.com/Kyle-Hosman/az-mods-sdk) has the template, the guide and
+[AZ-MODS SDK](https://github.com/paixaop/az-mods-sdk) has the template, the guide and
 the publishing rules.
 
 ## Bug reports
@@ -20,8 +20,9 @@ the publishing rules.
 | Step | Where |
 |---|---|
 | Read how the tree is organized and its conventions | [ARCHITECTURE.md](ARCHITECTURE.md), section 9 |
-| Follow the stability practices every mod follows | the SDK's [Guidelines](https://github.com/Kyle-Hosman/az-mods-sdk/blob/main/docs/GUIDELINES.md) |
-| Run the unit tests, all three passes | `tests/run-linux.sh` ([docs/TESTING.md](docs/TESTING.md)) |
+| Follow the stability practices every mod follows | the SDK's [Guidelines](https://github.com/paixaop/az-mods-sdk/blob/main/docs/GUIDELINES.md) |
+| Document changed behavior and how to verify it | the owning guide in [docs/](docs/README.md) for the core, and the [SDK API reference](https://github.com/paixaop/az-mods-sdk/blob/main/docs/API.md) for public calls and examples |
+| Run the unit and SDK integration tests, all three passes | `tests/run-linux.sh` ([docs/TESTING.md](docs/TESTING.md)) |
 | Run the deck script suites, for a change under `deck/` | `deck/test/run.sh` ([deck/README.md](deck/README.md#tests)) |
 | Test on a deck: the change and its control, on every deck it applies to | [docs/TESTING.md](docs/TESTING.md#5-on-a-real-deck) |
 | Install the pre-push hook | `tools/install-hooks.sh` runs `tools/public-hygiene` over the tree and the pushed commit messages (rules in `.public-hygiene.json`) |

@@ -1,9 +1,9 @@
 # Library editing
 
-Playlist Editing writes to the rekordbox library on a DJ's USB stick. A bug here does not
-stop the music; it loses playlists, or leaves a USB that rekordbox refuses to open. Every
-rule on this page comes from one of those outcomes; the short list is in
-[Rules for contributors](#rules-for-contributors).
+Playlist Editing writes to the rekordbox library on a DJ's USB stick. An incorrect write
+can lose playlists or leave a USB that rekordbox refuses to open. The deck controls and SDK
+requests share the library-thread writer and Device Library sync. See
+[Rules for contributors](#rules-for-contributors) before changing either path.
 
 ## Code
 
@@ -14,12 +14,15 @@ The deck side is part of `azmod.so`:
 | `src/azmod/playlist_editor.c` | knob reorder of tracks and playlists; NEW, RENAME and folder REMOVE; the hand-off to each USB's library thread; the `export.pdb` follow-up after every edit (`mv_pdb_sync`) and after EP147's own playlist writes (the writer hooks) |
 | `src/azmod/playlist_actions.c` | the MENU actions: REMOVE, ADD TO, COPY, CUT, PASTE, UNDO, Tag List copy; every result message |
 | `src/azmod/menu_popup.c` | the buttons in EP147's own MENU panel |
-| `src/azmod/library_edits.c` | every write: the undo journal, the library backup, cross-stick copy, the SQL spool |
+| `src/azmod/library_edits.c`, `playlist_undo.c` | library backup, edit journal, undo and copy planning |
+| `src/azmod/playlist_copy_worker.c`, `library_spool_apply.c`, `playlist_copy_sync.c` | copy files, apply queued rows, then sync the Device Library |
 | `src/azmod/library_db.c` | SQLite helpers on EP147's own connection; the per-stick library server check |
 | `src/azmod/pdb_sync.c` | keeps `export.pdb` consistent with `exportLibrary.db` (libc only) |
 | `src/azmod/pdb_stock.c` | the schedule for re-syncing `export.pdb` after EP147's own playlist writes (libc only) |
 | `src/azmod/stem_marks.c` | Stem Marks' read-only library connection and its eject rules |
-| `src/azmod/sdk_lib.c` | the community mod Library service's read-only connection |
+| `src/azmod/sdk_lib.c`, `sdk_playlist_order.c`, `sdk_playlist_tree.c` | the community mod Library service's read-only enumeration and revisioned snapshots |
+| `src/azmod/sdk_playlist_bindings.c`, `sdk_playlist_move.c` | caller checks, admission, the message-thread handoff and result retention |
+| `src/azmod/sdk_playlist_copy.c`, `sdk_playlist_edit.c`, `sdk_playlist_edit_jobs.c` | ordered-copy and typed edit execution, including cross-stick copy admission |
 
 The desktop app's backup and repair are specified in
 [The app's Library Backup and Repair](#the-apps-library-backup-and-repair) by what they read
@@ -87,8 +90,30 @@ Changes to the stock buttons:
 | ALL DELETE | hidden and disabled; a click that still reaches it is refused (it removes every playlist on the USB behind a box that only says "ALL DELETE") |
 | Tag List actions, PLAYED / UNPLAYED | stock |
 
-Tracks are reordered and removed only in a list sorted by `#` ascending: only there does a
-display row equal a stored position.
+The deck controls reorder and remove tracks only in a list sorted by `#` ascending, where
+the display row matches the stored position.
+
+### How SDK edits reach the writer
+
+The SDK Library service reads USB playlist order and folder children through a read-only
+connection. Each page carries the source generation, library identity and revision that
+qualify its rows. The [SDK playlist and folder reference](https://github.com/paixaop/az-mods-sdk/blob/main/docs/API.md#playlist-and-folder-edits)
+covers request fields and polling from a mod.
+
+1. With Playlist Editing enabled, `sdk_playlist_move.c` accepts one SDK edit at a time.
+   The message thread arms it when the shared editor slot is idle. The edit expires if
+   the native library thread cannot take it within `MV_DEADLINE_MS`.
+2. On the USB's library thread, the writer checks the qualified USB source, the live
+   connection's backing file and autocommit. Each operation re-reads the order or folder
+   revision it depends on. A single-row move also checks the entry ID at the supplied
+   position, so repeated occurrences of a track stay distinct.
+3. For a same-USB ordered copy, the transaction checks the destination folder's ID, parent
+   and name, then verifies the source revision and the new rows before committing. It
+   leaves the source playlist intact. A typed reorder verifies and commits the entire new
+   row order in one transaction. The same-USB paths use the deck backup and undo machinery.
+4. After a confirmed write, core refreshes the list cache and attempts the Device Library
+   sync. The result carries the write outcome and the `export.pdb` sync outcome separately.
+   Cross-stick COPY finishes through the [copy worker and spool](#cross-stick-copy-and-the-spool).
 
 ### How one edit runs
 
@@ -145,13 +170,15 @@ display row equal a stored position.
 | Tracks in one cross-stick copy | 300 | `CP_MAX_TRACKS`, `library_edits.c` |
 | Playlists and folders inside one removed or copied folder | 500 | `FD_MAX`, `playlist_editor.c` |
 | Tagged tracks in one COPY | 100 | `TAG_MAX`, `azmod_internal.h` |
-| One spool file | 1 MB | `LS_SPOOL_CAP`, `library_edits.c` |
+| One spool file | 1 MB | `LS_SPOOL_CAP`, `library_spool_apply.c` |
+| SDK ordered copy, full reorder or folder snapshot | 20,000 rows | `AZ_PLAYLIST_COPY_LIMIT`, `azmod-mod.h` |
 | Undo depth | 32 | `JS_MAX`, `library_edits.c` |
 | Request taken by a library thread | 2.5 s | `MV_DEADLINE_MS`, `playlist_editor.c` |
 
 ### Cross-stick copy and the spool
 
-PASTE onto the other USB copies the files first and the rows last (`library_edits.c`):
+Both the deck's cross-stick PASTE and the SDK's cross-stick COPY transfer files before
+writing rows.
 
 1. The source USB's library thread reads the rows, read-only.
 2. A `SCHED_IDLE` worker copies the audio, its three analysis files (`ANLZ0000.DAT`, `.EXT`,
@@ -165,10 +192,13 @@ PASTE onto the other USB copies the files first and the rows last (`library_edit
    | Artwork | goes to `PIONEER/Artwork/azcp/<source media id>_<name>`, since artwork names are per-stick sequences |
 
 3. The worker writes the rows as SQL to `<stick>/PIONEER/azspool/azcp-<...>.sql` (written
-   as `.tmp`, fsynced, then renamed) and waits up to 30 s for it to be applied. A spool not
-   applied by then stays in place and is applied when that USB's library thread is next
-   free.
-4. The target USB's library thread applies the spool (`ls_apply_file`):
+   as `.tmp`, fsynced, then renamed) and waits up to 30 s. A deck PASTE spool can remain
+   queued for a later library-thread message. An SDK `azcp-sdk-` spool belongs to the
+   current transfer and the worker removes it if it is still waiting at timeout. Files
+   copied earlier can remain on the destination USB.
+4. The target USB's library thread applies the spool (`library_spool_apply.c`). For an
+   SDK copy it checks the active transfer, both USB identities and the destination folder
+   revision, then verifies the new branch and entry counts before committing.
 
    | Check | On failure |
    |---|---|
@@ -181,12 +211,15 @@ PASTE onto the other USB copies the files first and the rows last (`library_edit
    Inside the same transaction, after the spool's statements, a pasted track the target
    already had is pointed at the copied artwork when its own artwork file is gone; a failure
    there keeps the rows already written. After `COMMIT`, `export.pdb` is synced with the source USB's
-   `export.pdb` as the donor of track rows, and only then is the spool deleted: the deletion
-   is what tells the worker the paste is done.
+   `export.pdb` as the donor of track rows. The writer then deletes the applied spool. The
+   SDK result takes its created playlist ID and sync outcome from the writer's receipt.
 
 A pasted playlist is always a new list. If its name is taken at that level it is named
-`<name> (1)`, `(2)` and so on, as rekordbox's own device import does; the free name is chosen
-inside the spool's transaction.
+`<name> (1)`, `(2)` and so on, as rekordbox's own device import does. The free name is
+chosen inside the spool's transaction.
+
+For host fixtures covering the handoff and spool code, see the
+[playlist edit tests](CORE-SDK-AUTOMATION.md#playlist-edits).
 
 ## Keeping export.pdb in sync
 

@@ -99,7 +99,8 @@ static const char CP_SELECT[] =
 enum {
     CP_IDLE,
     CP_COPYING,
-    CP_DONE
+    CP_DONE,
+    CP_SDK_DONE
 };
 enum {
     CPK_TRACK,
@@ -134,8 +135,15 @@ static struct {
     struct cp_node *node; /* CPK_FOLDER: heap, filled with trk */
     int nnode;
     _Atomic int done_n; /* tracks whose files are copied (progress) */
+    bool (*sdk_media_current)(void);
+    int (*sdk_destination)(void *);
     int rc;
 } g_cp;
+static pthread_mutex_t g_cp_spool_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+    char path[300];
+    uint32_t playlist_id, device_library;
+} g_cp_sdk;
 /* Some stick may hold a spool no copy is waiting for: one left by a copy that gave up
  * waiting (-58), or by an EP147 restart before it was applied. 1 at start, so the first
  * spool scan looks once; ls_tick clears it when no spool is left. */
@@ -832,129 +840,7 @@ anlz_done:;
 }
 /* A spool, whole or not at all: <path>.tmp written and synced, then renamed. 0 = in place; -1 =
  * nothing left (a short spool on a full or pulled stick would apply the rows before the cut). */
-static int cp_spool_write(const char *tmp, const char *path, const char *sql) {
-    FILE *f = fopen(tmp, "we");
-    if (!f)
-        return -1;
-    int ok = fputs(sql, f) >= 0;
-    ok = fflush(f) == 0 && ok;
-    ok = fsync(fileno(f)) == 0 && ok;
-    ok = fclose(f) == 0 && ok;
-    if (!ok || rename(tmp, path) != 0) {
-        unlink(tmp);
-        return -1;
-    }
-    return 0;
-}
-static void *cp_worker(void *arg) {
-    (void) arg;
-    struct sched_param sp = {0};
-    pthread_setschedparam(pthread_self(), SCHED_IDLE, &sp);
-    FILE *lg = azlog_open("/tmp/azmod-copy.log", "a");
-    if (lg)
-        setvbuf(lg, NULL, _IONBF, 0);
-    if (lg)
-        fprintf(lg, "COPY kind=%d n=%d %s -> %s pl=%u attr=%u \"%s\"\n", g_cp.kind, g_cp.ntrk,
-                g_cp.src_mount, g_cp.dst_mount, g_cp.dst_pl, g_cp.dst_attr, g_cp.dst_name);
-    char *sql = 0;
-    for (int k = 0; k < g_cp.ntrk; k++) {
-        int rc = cp_copy_track(&g_cp.trk[k], lg);
-        if (rc) {
-            g_cp.rc = rc;
-            goto out;
-        } /* nothing is written to the library */
-        __atomic_store_n(&g_cp.done_n, k + 1, __ATOMIC_RELEASE);
-    }
-    size_t cap = (size_t) g_cp.ntrk * 4096 + (size_t) g_cp.nnode * 512 + 8192;
-    sql = malloc(cap);
-    if (!sql || cp_build_spool(sql, cap) < 0) {
-        g_cp.rc = -54;
-        goto out;
-    }
-    char sp_dir[200], spath[300], sptmp[320];
-    snprintf(sp_dir, sizeof sp_dir, "%s/PIONEER/azspool/", g_cp.dst_mount);
-    cp_mkdirs(sp_dir);
-    snprintf(spath, sizeof spath, "%sazcp-%04x-%u-%lld.sql", sp_dir, g_cp.src_media,
-             g_cp.kind == CPK_TRACK ? g_cp.cid : g_cp.src_pl, drag_now_ms());
-    snprintf(sptmp, sizeof sptmp, "%s.tmp", spath);
-    if (cp_spool_write(sptmp, spath, sql) != 0) {
-        g_cp.rc = -55;
-        goto out;
-    }
-    if (lg)
-        fprintf(lg, "spool %s (%zu bytes)\n", spath, strlen(sql));
-    for (int waited = 0; waited < 300 && access(spath, F_OK) == 0; waited++)
-        usleep(100000);
-    char bad[340];
-    snprintf(bad, sizeof bad, "%s.failed", spath);
-    if (access(bad, F_OK) == 0) {
-        g_cp.rc = -56;
-        goto out;
-    }
-    snprintf(bad, sizeof bad, "%s.rejected", spath);
-    if (access(bad, F_OK) == 0) {
-        g_cp.rc = -57;
-        goto out;
-    }
-    /* -58: the rows are written but not yet applied (the stick's library thread was busy
-     * for the whole wait). The spool stays where it is and ls_tick keeps servicing it until
-     * it is applied, so the paste finishes on its own. */
-    g_cp.rc = access(spath, F_OK) == 0 ? -58 : 0;
-    if (g_cp.rc == -58)
-        __atomic_store_n(&g_ls_leftover, 1, __ATOMIC_RELEASE);
-out:
-    free(sql);
-    free(g_cp.trk);
-    g_cp.trk = 0;
-    free(g_cp.node);
-    g_cp.node = 0;
-    if (lg) {
-        fprintf(lg, "DONE rc=%d\n", g_cp.rc);
-        fclose(lg);
-    }
-    __atomic_store_n(&g_cp.state, CP_DONE, __ATOMIC_RELEASE);
-    return NULL;
-}
-/* message thread: 0 when no copy is reading or copying, so g_cp may be set up. The callers
- * check it before they write any g_cp field, since a running copy reads them. */
-static int cp_busy(void) {
-    if (__atomic_load_n(&g_cp.state, __ATOMIC_ACQUIRE) != CP_IDLE)
-        return -2;
-    if (__atomic_load_n(&g_drag_on, __ATOMIC_RELAXED))
-        return -1;
-    if (__atomic_load_n(&g_mv_state, __ATOMIC_ACQUIRE) != MV_IDLE)
-        return -2;
-    return 0;
-}
-/* message thread */
-static int cp_arm(unsigned src_media, struct pl_addtgt *t) {
-    int busy = cp_busy();
-    if (busy)
-        return busy;
-    free(g_cp.trk);
-    g_cp.trk = 0;
-    g_cp.ntrk = 0;
-    free(g_cp.node);
-    g_cp.node = 0;
-    g_cp.nnode = 0;
-    g_cp.done_n = 0;
-    g_cp.rc = 0;
-    g_cp.src_media = src_media;
-    g_cp.dst_pl = t->pl;
-    g_cp.dst_attr = t->attr;
-    utf8_copy(g_cp.dst_name, sizeof g_cp.dst_name, t->name);
-    snprintf(g_cp.dst_mount, sizeof g_cp.dst_mount, "%s", t->mount);
-    g_mv.op = MV_OP_CPREAD;
-    g_mv.pl = 0;
-    g_mv.media = src_media;
-    g_mv.from = g_mv.to = 0;
-    utf8_copy(g_mv.name, sizeof g_mv.name, t->name);
-    g_mv.deadline = drag_now_ms() + MV_DEADLINE_MS;
-    g_mv.rc = 0;
-    __atomic_store_n(&g_mv_state, MV_ARMED, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_mv_kick, 1, __ATOMIC_RELEASE);
-    return 0;
-}
+#include "playlist_copy_worker.c"
 static int cp_request(unsigned src_media, unsigned cid, struct pl_addtgt *t) {
     if (t->attr == PL_ATTR_FOLDER)
         return -60; /* a track needs a playlist, not a folder */
@@ -1387,113 +1273,7 @@ static int jr_cmp_pc(const void *a, const void *b) {
         return x->seq < y->seq ? -1 : 1;
     return x->cid < y->cid ? -1 : x->cid > y->cid;
 }
-static int jr_same(struct jpl *a, int na, struct jpl *b, int nb, struct jpc *c, int nc,
-                   struct jpc *d, int nd) {
-    if (na != nb || nc != nd)
-        return 0;
-    qsort(a, na, sizeof *a, jr_cmp_pl);
-    qsort(b, nb, sizeof *b, jr_cmp_pl);
-    qsort(c, nc, sizeof *c, jr_cmp_pc);
-    qsort(d, nd, sizeof *d, jr_cmp_pc);
-    for (int i = 0; i < na; i++)
-        if (a[i].id != b[i].id || a[i].seq != b[i].seq || a[i].img != b[i].img ||
-            a[i].attr != b[i].attr || a[i].parent != b[i].parent || strcmp(a[i].name, b[i].name))
-            return 0;
-    for (int i = 0; i < nc; i++)
-        if (c[i].pl != d[i].pl || c[i].cid != d[i].cid || c[i].seq != d[i].seq)
-            return 0;
-    return 1;
-}
-static void lib_invalidate(uintptr_t cache, void *conn, FILE *lg);
-static int lp_exec(void *conn, const char *sql, FILE *lg);
-static int sq_exec4(void *conn, const char *sql, long long a, long long b, long long c,
-                    long long d);
-/* the rows of an entry's scopes as they are now (jr_read_now, for a stored entry) */
-static int js_read_now(void *c, struct jentry *e, struct jpl **pl, int *npl, int *cpl,
-                       struct jpc **pc, int *npc, int *cpc) {
-    *npl = *npc = 0;
-    for (int i = 0; i < e->n_par; i++)
-        if (jr_read_pl(c, e->sc_par[i], pl, npl, cpl))
-            return -1;
-    for (int i = 0; i < e->n_pc; i++)
-        if (jr_read_pc(c, e->sc_pc[i], pc, npc, cpc))
-            return -1;
-    return 0;
-}
-static int jr_undo(uintptr_t conn, uintptr_t cache, FILE *lg) {
-    void *c = (void *) conn;
-    static int (*bind_text)(void *, int, const char *, int, void *);
-    if (!bind_text)
-        *(void **) &bind_text = dlsym(RTLD_DEFAULT, "sqlite3_bind_text");
-    if (!bind_text || !cache)
-        return -40;
-    int nst = __atomic_load_n(&g_js_n, __ATOMIC_ACQUIRE);
-    if (nst < 1)
-        return -82;
-    struct jentry *e = &g_js[nst - 1];
-    snprintf(g_js_undone, sizeof g_js_undone, "%s", e->desc);
-    struct jpl *npl = 0;
-    struct jpc *npc = 0;
-    int nn = 0, cn = 0, mn = 0, cm = 0, rc = -1;
-    if (js_read_now(c, e, &npl, &nn, &cn, &npc, &mn, &cm))
-        goto out;
-    if (!jr_same(npl, nn, e->apl, e->napl, npc, mn, e->apc, e->napc)) {
-        rc = -80;
-        goto out;
-    } /* changed since */
-    rc = lp_exec(c, "BEGIN", lg);
-    for (int i = 0; !rc && i < e->napl; i++)
-        rc = sq_exec4(c, "DELETE FROM playlist WHERE playlist_id = ?1", e->apl[i].id, 0, 0, 0);
-    for (int i = 0; !rc && i < e->n_pc; i++)
-        rc = sq_exec4(c, "DELETE FROM playlist_content WHERE playlist_id = ?1", e->sc_pc[i], 0, 0,
-                      0);
-    for (int i = 0; !rc && i < e->nbpl; i++) {
-        void *st = 0;
-        struct jpl *r = &e->bpl[i];
-        if (g_sq.prepare(c,
-                         "INSERT INTO playlist (playlist_id, sequenceNo, name, image_id, "
-                         "attribute, playlist_id_parent) "
-                         "VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                         -1, &st, 0) != 0 ||
-            !st) {
-            rc = -42;
-            break;
-        }
-        g_sq.bind_int64(st, 1, r->id);
-        g_sq.bind_int64(st, 2, r->seq);
-        bind_text(st, 3, r->name, -1, (void *) -1);
-        g_sq.bind_int64(st, 4, r->img);
-        g_sq.bind_int64(st, 5, r->attr);
-        g_sq.bind_int64(st, 6, r->parent);
-        rc = g_sq.step(st) == 101 ? 0 : -43;
-        g_sq.finalize(st);
-    }
-    for (int i = 0; !rc && i < e->nbpc; i++)
-        rc = sq_exec4(c,
-                      "INSERT INTO playlist_content (playlist_id, content_id, sequenceNo) VALUES "
-                      "(?1, ?2, ?3)",
-                      e->bpc[i].pl, e->bpc[i].cid, e->bpc[i].seq, 0);
-    if (!rc) { /* read back: exactly the before rows */
-        if (js_read_now(c, e, &npl, &nn, &cn, &npc, &mn, &cm) ||
-            !jr_same(npl, nn, e->bpl, e->nbpl, npc, mn, e->bpc, e->nbpc))
-            rc = -81;
-    }
-    lp_exec(c, rc ? "ROLLBACK" : "COMMIT", lg);
-out:
-    if (lg)
-        fprintf(lg, "UNDO [%d] \"%s\" rc=%d (rows: playlist %d -> %d, tracks %d -> %d)\n", nst,
-                e->desc, rc, e->napl, e->nbpl, e->napc, e->nbpc);
-    if (!rc)
-        lib_invalidate(cache, c, lg);
-    if (!rc || rc == -80) { /* undone, or no longer undoable: off the stack either way */
-        js_free(e);
-        __atomic_store_n(&g_js_n, nst - 1, __ATOMIC_RELEASE);
-        jr_clear();
-    }
-    free(npl);
-    free(npc);
-    return rc > 0 ? -43 : rc;
-}
+#include "playlist_undo.c"
 static char g_pc_src[PL_TGT_NAME_MAX]; /* the source's name, for the message */
 static int plo_place_after(void *c, long long parent, long long id, long long after);
 static int plo_dest_ok(void *c, long long dest, const char *name);
@@ -3016,20 +2796,7 @@ static int ls_pdb_sync_root(void *conn, const char *root, const char *src, const
 }
 /* hint: the source stick the spool's first line names ("" when it names none). Used
  * when no copy to this stick is in flight: a spool applied after its copy stopped waiting. */
-static void ls_pdb_sync(void *conn, const char *spool, const char *hint, FILE *lg) {
-    const char *b = strrchr(spool, '/'), *cut = strstr(spool, "/PIONEER/azspool/");
-    if (!b || strncmp(b + 1, "azcp-", 5) || !cut)
-        return; /* not a cross-stick copy's spool: no source rows */
-    char root[300];
-    snprintf(root, sizeof root, "%.*s", (int) (cut - spool), spool);
-    const char *src = 0;
-    if (__atomic_load_n(&g_cp.state, __ATOMIC_ACQUIRE) == CP_COPYING &&
-        !strcmp(g_cp.dst_mount, root))
-        src = g_cp.src_mount;
-    else if (hint[0] && strcmp(hint, root))
-        src = hint;
-    ls_pdb_sync_root(conn, root, src, b + 1, lg);
-}
+#include "playlist_copy_sync.c"
 /* The source stick a cross-stick spool names on its first line, into out (else "").
  * Only a plain "/media/usb/<name>" is taken: the file sits on a stick anyone can write,
  * and the path is only ever read from (its export.pdb). */
@@ -3044,137 +2811,7 @@ static void ls_source_hint(const char *buf, char *out, size_t n) {
         return;
     snprintf(out, n, "/media/usb/%.*s", (int) k, name);
 }
-#define LS_SPOOL_CAP (1 << 20) /* 1 MB cap per spool */
-struct ls_apply {
-    void *conn;
-    uintptr_t cache;
-    const char *path;
-    char *buf;
-    FILE *log;
-    size_t size;
-    int statements, done;
-    char hint[96], verify[6600];
-};
-static int ls_apply_fail(struct ls_apply *s, const char *suffix, int code) {
-    char bad[1100];
-    snprintf(bad, sizeof bad, "%s.%s", s->path, suffix);
-    if (rename(s->path, bad) && s->log) fprintf(s->log, "FAILED %s: could not record %s outcome\n", s->path, suffix);
-    return code;
-}
-static int ls_apply_read(struct ls_apply *s) {
-    FILE *f = fopen(s->path, "re");
-    if (!f) return -1;
-    s->size = fread(s->buf, 1, LS_SPOOL_CAP - 1, f);
-    int failed = ferror(f);
-    fclose(f);
-    if (failed) return -1;
-    s->buf[s->size] = 0;
-    if (s->size >= LS_SPOOL_CAP - 1) return ls_apply_fail(s, "rejected", -2);
-    if (memchr(s->buf, 0, s->size)) return ls_apply_fail(s, "rejected", -3);
-    ls_source_hint(s->buf, s->hint, sizeof s->hint);
-    return 0;
-}
-static int ls_analysis_expectation(struct ls_apply *s) {
-    static const char prefix[] = "-- AZMOD analysis-link ";
-    if (strncmp(s->buf, prefix, sizeof prefix - 1)) return 0;
-    unsigned content = 0;
-    char audio[4096], analysis[2048];
-    int used = 0;
-    if (sscanf(s->buf + sizeof prefix - 1, "%u %4095[0-9a-f] %2047[0-9a-f]%n", &content, audio, analysis, &used) != 3 || !content) return -3;
-    if (s->buf[sizeof prefix - 1 + used] != '\n' || strlen(audio) % 2 || strlen(analysis) % 2) return -3;
-    int n = snprintf(s->verify, sizeof s->verify,
-                     "SELECT 1 FROM content WHERE content_id=%u AND path=CAST(X'%s' AS TEXT) AND analysisDataFilePath=CAST(X'%s' AS TEXT)", content, audio, analysis);
-    return n < 0 || n >= (int) sizeof s->verify ? -3 : 0;
-}
-static char *ls_line_start(char *line) {
-    while (*line == ' ' || *line == '\t' || *line == '\r') ++line;
-    return line;
-}
-static int ls_line_valid(char *l) {
-    size_t k = strlen(l);
-    while (k && (l[k - 1] == '\r' || l[k - 1] == ' '))
-        k--; /* measured only: preserve the marker search in pass 2 */
-    if (!ls_allowed(l) || k < 2 || l[k - 1] != ';' || memchr(l, ';', k - 1) ||
-        memchr(l, 0x01, k)) return 0;
-    return 1;
-}
-static int ls_apply_validate(struct ls_apply *s) {
-    for (char *line = s->buf; line && *line;) {
-        char *end = strchr(line, '\n');
-        if (end) *end = 0;
-        char *l = ls_line_start(line);
-        if (*l && strncmp(l, "--", 2)) {
-            if (!ls_line_valid(l)) return ls_apply_fail(s, "rejected", -3);
-            ++s->statements;
-        }
-        if (end) *end = 0x01;
-        line = end ? end + 1 : NULL;
-    }
-    return 0;
-}
-static int ls_apply_statements(struct ls_apply *s) {
-    for (char *line = s->buf; line && *line;) {
-        char *end = strchr(line, 0x01);
-        if (end) *end = 0;
-        char *l = ls_line_start(line);
-        if (*l && strncmp(l, "--", 2)) {
-            int rc = lp_exec(s->conn, l, 0);
-            if (rc) return rc;
-            ++s->done;
-        }
-        line = end ? end + 1 : NULL;
-    }
-    return 0;
-}
-static int ls_apply_verify(struct ls_apply *s) {
-    if (!s->verify[0]) return 0;
-    void *statement = NULL;
-    int rc = g_sq.prepare(s->conn, s->verify, -1, &statement, NULL);
-    if (rc || !statement) return rc ? rc : -1;
-    int step = g_sq.step(statement);
-    rc = g_sq.finalize(statement);
-    return rc ? rc : step == 100 ? 0
-                                 : -1;
-}
-static void ls_apply_art(struct ls_apply *s) {
-    const char *cut = strstr(s->path, "/PIONEER/azspool/");
-    if (!cut) return;
-    char root[600];
-    snprintf(root, sizeof root, "%.*s", (int) (cut - s->path), s->path);
-    if (ls_art_fix(s->conn, root, s->buf, s->size, s->log) < 0 && s->log)
-        fprintf(s->log, "  art: a statement failed; the rows before it and the spool's stand\n");
-}
-static int ls_apply_finish(struct ls_apply *s, int rc) {
-    if (!rc) rc = lp_exec(s->conn, "COMMIT", 0);
-    if (rc) {
-        int rollback = lp_exec(s->conn, "ROLLBACK", 0);
-        if (s->log) fprintf(s->log, "FAILED %s rc=%d rollback=%d (%d/%d statements ran)\n", s->path, rc, rollback, s->done, s->statements);
-        return ls_apply_fail(s, "failed", -4);
-    }
-    if (s->log) fprintf(s->log, "APPLIED %s: %d statement(s)\n", s->path, s->statements);
-    ls_pdb_sync(s->conn, s->path, s->hint, s->log);
-    if (unlink(s->path)) return -1;
-    lib_invalidate(s->cache, s->conn, s->log);
-    return 0;
-}
-static int ls_apply_transaction(struct ls_apply *s) {
-    if (g_sq.get_autocommit(s->conn) != 1) return -4;
-    if (lib_backup(s->conn, s->log)) return ls_apply_fail(s, "failed", -4);
-    int rc = lp_exec(s->conn, "BEGIN", 0);
-    if (!rc) rc = ls_apply_statements(s);
-    if (!rc) rc = ls_apply_verify(s);
-    if (!rc) ls_apply_art(s);
-    return ls_apply_finish(s, rc);
-}
-/* On the owning library thread. A queued file is never itself proof of success. */
-static int ls_apply_buf(void *conn, uintptr_t cache, const char *path, char *buf, FILE *lg) {
-    struct ls_apply state = {.conn = conn, .cache = cache, .path = path, .buf = buf, .log = lg};
-    int rc = ls_apply_read(&state);
-    if (rc) return rc;
-    if (ls_analysis_expectation(&state)) return ls_apply_fail(&state, "rejected", -3);
-    rc = ls_apply_validate(&state);
-    return rc ? rc : ls_apply_transaction(&state);
-}
+#include "library_spool_apply.c"
 static int ls_apply_file(void *conn, uintptr_t cache, const char *path, FILE *lg) {
     char *buf = malloc(LS_SPOOL_CAP);
     if (!buf)
