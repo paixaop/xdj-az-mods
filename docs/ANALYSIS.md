@@ -32,8 +32,11 @@ released on completion or retirement.
 
 Phrase work requires and preserves the loaded native grid. Vocal-only work does
 not need a grid. Both extraction stages read the private analysis model.
-Populated phrase/vocal maps are preserved, including valid
-all-zero instrumental timelines. Errors remain visible in status and core logs.
+Populated phrase/vocal maps are preserved, including masked rekordbox vocal
+exports and valid all-zero instrumental timelines. The deck banner names the
+stages actually running and reports what was generated after publication.
+Reusing existing analysis without extraction is silent. Errors remain visible
+in status and core logs.
 With normal core logging enabled, startup and request failures are written to
 `/tmp/azmod-analysis.log` under the existing core log size cap; debug tracing is
 not required.
@@ -78,11 +81,25 @@ retirement suppresses delivery to that lifetime. See the SDK service contract.
 
 ## Execution and optimizations
 
+Automatic extraction checks the saved and loaded maps before choosing workers.
+With both switches enabled, the defaults are
+
+| Already available | Start banner | Workers |
+| --- | --- | --- |
+| Phrases | Extracting vocals | Up to 3 for vocals |
+| Vocals | Extracting phrases | Up to 3 for phrases |
+| Neither | Extracting phrases and vocals | 1 for phrases and 2 for vocals, concurrently |
+| Both | None | No extraction |
+
+With only one switch enabled, that stage also uses up to three workers when
+missing. Short inputs can have fewer independent batches than workers.
+Thread overrides apply only to stages that need to run.
+
 | Control | Values | Default |
 | --- | --- | --- |
-| `TRACK_ANALYSIS_STAGE_MODE` | `sequential`, `concurrent` | `concurrent` when both components are requested, `sequential` for a single component |
-| `TRACK_ANALYSIS_PHRASE_THREADS` | `1`, `2`, `3` | `1` |
-| `TRACK_ANALYSIS_PVDI_THREADS` | `1`, `2`, `3` | `2` for combined concurrent work, `1` for sequential work |
+| `TRACK_ANALYSIS_STAGE_MODE` | `sequential`, `concurrent` | Both missing stages run concurrently. A single stage parallelizes its own work. |
+| `TRACK_ANALYSIS_PHRASE_THREADS` | `1`, `2`, `3` | `3` for phrases alone, `1` for combined work or explicit sequential mode |
+| `TRACK_ANALYSIS_PVDI_THREADS` | `1`, `2`, `3` | `3` for vocals alone, `2` for combined work, `1` for explicit sequential mode |
 
 Concurrent combined work accepts phrase/vocal splits 1/1, 1/2 and 2/1.
 Sequential stages each accept up to three threads. Invalid counts or an

@@ -55,7 +55,7 @@ struct sa_job {
     struct sa_tags published_tags;
     int owner, needs_link, link_queued;
     uint32_t needed;
-    int vocals, reader_fd;
+    int want_phrases, vocals, reader_fd;
     int loaded, deck, streaming;
     int display_read; /* synchronous, read-only native-load lease; no producer owner */
     unsigned vocal_length_s;
@@ -888,8 +888,9 @@ static int sa_recapture_loaded(struct sa_job *j) {
     return rc;
 }
 static int sa_loaded_phrase_need(struct sa_job *j, uint32_t native_phrases) {
-    j->needed = (j->needed & AZ_ANALYSIS_VOCALS) | (native_phrases ? 0 : AZ_DATA_PHRASES);
-    if (native_phrases) return AZ_OK;
+    j->needed &= AZ_ANALYSIS_VOCALS;
+    if (!j->want_phrases || native_phrases) return AZ_OK;
+    j->needed |= AZ_DATA_PHRASES;
     int rc = sa_refresh_saved(j);
     if (rc != AZ_NOT_FOUND) return rc;
     j->needed &= ~AZ_DATA_PHRASES;
@@ -928,11 +929,13 @@ static int sa_capture_loaded(struct sa_job *j, uint32_t *phrases) {
         j->maps = NULL;
         return rc;
     }
+    if (!j->want_phrases) return AZ_OK;
     return j->maps->read(&j->native_map.phrases, AZNM_PHRASES, NULL, 0, phrases);
 }
 static void sa_usb_attach(struct sa_job *found, const struct sa_job *native) {
     struct sa_job saved = *found;
     saved.loaded = 1;
+    saved.want_phrases = native->want_phrases;
     saved.deck = native->deck;
     saved.load = native->load;
     saved.native_epoch = native->native_epoch;
@@ -1129,7 +1132,7 @@ static int sa_loaded_lease(struct sa_job *j, const struct azstatus_native_v1 *ap
         sa_job_drop(j);
         return ANALYSIS_SOURCE_COMPLETE;
     }
-    if (!phrases && (rc = sa_capture_grid(j))) {
+    if (j->want_phrases && !phrases && (rc = sa_capture_grid(j))) {
         sa_job_drop(j);
         return rc;
     }
@@ -1138,7 +1141,7 @@ static int sa_loaded_lease(struct sa_job *j, const struct azstatus_native_v1 *ap
 static int sa_loaded_request_valid(int owner, int deck, uint64_t load, const struct sa_open_result *out) {
     return owner >= 0 && deck >= 0 && deck < 4 && load && out;
 }
-static int sa_open_loaded(az_analysis_owner lifetime, int deck, uint64_t load, struct sa_open_result *out, int vocals) {
+static int sa_open_loaded(az_analysis_owner lifetime, int deck, uint64_t load, struct sa_open_result *out, uint32_t components) {
     int owner = sa_source_owner_index(lifetime);
     if (!sa_loaded_request_valid(owner, deck, load, out)) return AZ_INVALID;
     if (!analysis_owner_current(lifetime)) return AZ_STALE;
@@ -1149,7 +1152,9 @@ static int sa_open_loaded(az_analysis_owner lifetime, int deck, uint64_t load, s
     struct azstatus_native_receipt receipt = {.size = sizeof receipt, .version = 1};
     int rc = sa_loaded_seed(api, deck, load, &receipt);
     if (rc) return rc;
-    struct sa_job job = {.owner = owner, .lifetime = lifetime, .reader_fd = -1, .loaded = 1, .deck = deck, .load = load, .native_epoch = receipt.epoch, .maps = maps, .vocals = vocals};
+    struct sa_job job = {.owner = owner, .lifetime = lifetime, .reader_fd = -1, .loaded = 1,
+                         .deck = deck, .load = load, .native_epoch = receipt.epoch, .maps = maps,
+                         .want_phrases = !!(components & AZ_DATA_PHRASES), .vocals = !!(components & AZ_ANALYSIS_VOCALS)};
     return sa_loaded_lease(&job, api, &receipt, out);
 }
 
@@ -1591,7 +1596,8 @@ int analysis_source_acquire(az_analysis_owner owner, const analysis_source_reque
     if (!analysis_owner_current(owner)) return AZ_STALE;
     struct sa_open_result lease = {0};
     int vocals = !!(request->components & AZ_ANALYSIS_VOCALS);
-    int rc = request->loaded ? sa_open_loaded(owner, request->deck, request->load, &lease, vocals) : sa_open(owner, &request->track, &lease, 0, vocals);
+    int rc = request->loaded ? sa_open_loaded(owner, request->deck, request->load, &lease, request->components)
+                             : sa_open(owner, &request->track, &lease, 0, vocals);
     if (rc != AZ_OK && rc != AZ_PENDING) return rc;
     *input = (analysis_source_input) {.lease = lease.job, .owner = owner, .reader_fd = -1, .bpm = lease.original_bpm, .track = lease.track, .deck = (unsigned) request->deck};
     memcpy(input->audio_path, lease.audio_path, sizeof input->audio_path);

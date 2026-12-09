@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include "sdk_vocals.h"
+#include "vd_anlz.h"
 #include <assert.h>
 #include <stdio.h>
 static void time_is(double got, double expected, unsigned rate) {
@@ -57,6 +58,18 @@ int main(void) {
     memset(file + 28 + 24, 0, 8);
     assert(sv_file(file, n, &v, NULL, 0) == AZ_OK && !v.interval_count && v.info.availability == AZ_AVAIL_EMPTY);
     assert(sa_tag_count(file, n, "PVDI") == 8);
+    /* A masked instrumental export is populated. Inspect without changing its bytes. */
+    sa_put32(file + 28 + 12, 0x80000400u);
+    memcpy(file + 28 + 24, VD_KEY, 8);
+    assert(sa_tag_count(file, n, "PVDI") == 8);
+    assert(!memcmp(file + 28 + 24, VD_KEY, 8));
+    assert(!sa_merge(file, n, tag, sizeof tag, &mn));
+    file[28 + 24] ^= 5;
+    assert(sa_tag_count(file, n, "PVDI") == -1);
+    memset(file + 28 + 24, 0, 8);
+    sa_put32(file + 28 + 12, 0x80000000u);
+    assert(sa_tag_count(file, n, "PVDI") == -1);
+    sa_put32(file + 28 + 12, 1024);
     file[28 + 19] = 2;
     assert(sv_file(file, n, &v, rows, 4) == AZ_UNSUPPORTED);
     file[28 + 19] = 1;

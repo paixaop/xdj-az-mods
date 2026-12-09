@@ -4,7 +4,7 @@
 #include <stdatomic.h>
 static _Atomic int started;
 /* Message-thread presentation cursors, not scheduler or result copies. */
-static uint64_t announced[4];
+static uint64_t announced[4], finished[4];
 
 int analysis_host_start(const char *assets, int enabled) {
     if (atomic_load_explicit(&started, memory_order_acquire)) return AZ_OK;
@@ -37,19 +37,26 @@ void analysis_host_configure(uint32_t components) {
     analysis_runtime_components(components);
     analysis_host_enable(components != 0);
 }
-static int analysis_notice_ready(unsigned deck, az_analysis_status_v1 *status) {
-    if (analysis_runtime_deck_status(deck, status) != AZ_OK) return 0;
-    if (!status->request_id || status->request_id == announced[deck]) return 0;
-    return status->state >= AZ_ANALYSIS_COMPLETE;
+static void analysis_banner_notice(unsigned deck, uint32_t components, int ready,
+                                   void (*banner)(const char *, int)) {
+    const char *message = analysis_extraction_message(components, ready);
+    if (!message || !banner) return;
+    char text[96];
+    snprintf(text, sizeof text, "Deck %u: %s", deck + 1, message);
+    banner(text, 3000);
 }
-static void analysis_notice(unsigned deck, const az_analysis_status_v1 *status,
+static void analysis_notice(unsigned deck, const az_analysis_status_v1 *status, uint32_t extraction,
                             void (*banner)(const char *, int), void (*diagnostic)(const char *)) {
-    char text[256];
-    announced[deck] = status->request_id;
-    if (status->state == AZ_ANALYSIS_COMPLETE && status->result == AZ_NOT_FOUND) return;
-    snprintf(text, sizeof text, "Deck %u: %s", deck + 1, analysis_result_message(status->result));
-    if (status->state == AZ_ANALYSIS_COMPLETE && status->result == AZ_OK && banner) banner(text, 3000);
-    if (status->result != AZ_OK && diagnostic) {
+    if (status->state == AZ_ANALYSIS_RUNNING && extraction && announced[deck] != status->request_id) {
+        announced[deck] = status->request_id;
+        analysis_banner_notice(deck, extraction, 0, banner);
+    }
+    if (status->state < AZ_ANALYSIS_COMPLETE || finished[deck] == status->request_id) return;
+    finished[deck] = status->request_id;
+    if (status->state == AZ_ANALYSIS_COMPLETE) {
+        if (status->result == AZ_OK) analysis_banner_notice(deck, extraction, 1, banner);
+    } else if (diagnostic) {
+        char text[256];
         snprintf(text, sizeof text, "Deck %u analysis result %d: %s", deck + 1,
                  status->result, status->diagnostic);
         diagnostic(text);
@@ -59,7 +66,9 @@ void analysis_host_notices(void (*banner)(const char *, int), void (*diagnostic)
     if (!atomic_load_explicit(&started, memory_order_acquire)) return;
     for (unsigned deck = 0; deck < 4; ++deck) {
         az_analysis_status_v1 status = {.size = sizeof status};
-        if (analysis_notice_ready(deck, &status)) analysis_notice(deck, &status, banner, diagnostic);
+        uint32_t extraction = 0;
+        if (analysis_runtime_deck_progress(deck, &status, &extraction) == AZ_OK && status.request_id)
+            analysis_notice(deck, &status, extraction, banner, diagnostic);
     }
 }
 void analysis_host_shutdown(void) {

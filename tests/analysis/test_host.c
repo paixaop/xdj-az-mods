@@ -8,6 +8,8 @@ static int start_result, starts, enables, last_enabled, retired, joined, reclaim
 static unsigned queries, banners, diagnostics;
 static az_analysis_owner accepted;
 static az_analysis_status_v1 observations[4];
+static uint32_t extractions[4];
+static char last_banner[96];
 static int replies[4];
 void analysis_runtime_components(uint32_t components) { (void) components; }
 int analysis_runtime_start(const char *assets) {
@@ -22,10 +24,13 @@ void analysis_runtime_enable(az_analysis_owner owner, int enabled) {
     ++enables;
     last_enabled = enabled;
 }
-int analysis_runtime_deck_status(unsigned deck, az_analysis_status_v1 *out) {
+int analysis_runtime_deck_progress(unsigned deck, az_analysis_status_v1 *out, uint32_t *extraction) {
     assert(deck < 4 && out->size == sizeof *out);
     ++queries;
-    if (replies[deck] == AZ_OK) *out = observations[deck];
+    if (replies[deck] == AZ_OK) {
+        *out = observations[deck];
+        *extraction = extractions[deck];
+    }
     return replies[deck];
 }
 void analysis_runtime_retire(az_analysis_owner owner) {
@@ -41,7 +46,8 @@ void analysis_source_retire(az_analysis_owner owner) {
     ++reclaimed;
 }
 static void banner(const char *text, int duration) {
-    assert(strstr(text, "Track analysis ready") && duration == 3000);
+    assert(duration == 3000 && strlen(text) < sizeof last_banner);
+    strcpy(last_banner, text);
     ++banners;
 }
 static void diagnostic(const char *text) {
@@ -49,6 +55,7 @@ static void diagnostic(const char *text) {
     ++diagnostics;
 }
 static void terminal(unsigned deck, uint64_t id, uint32_t state, int result) {
+    extractions[deck] = 0;
     observations[deck] = (az_analysis_status_v1) {.size = sizeof(az_analysis_status_v1),
                                                   .request_id = id,
                                                   .state = state,
@@ -87,6 +94,7 @@ static void result_delivery(void) {
     terminal(0, 1, AZ_ANALYSIS_RUNNING, AZ_PENDING);
     terminal(1, 2, AZ_ANALYSIS_SAVED, AZ_PENDING);
     terminal(2, 3, AZ_ANALYSIS_COMPLETE, AZ_OK);
+    extractions[2] = AZ_DATA_PHRASES;
     terminal(3, 4, AZ_ANALYSIS_FAILED, AZ_FAILED);
     replies[2] = AZ_BUSY;
     analysis_host_notices(banner, diagnostic);
@@ -94,6 +102,7 @@ static void result_delivery(void) {
     replies[2] = AZ_OK;
     analysis_host_notices(banner, diagnostic);
     assert(banners == 1 && diagnostics == 1 && queries == 8);
+    assert(!strcmp(last_banner, "Deck 3: Phrases ready"));
     analysis_host_notices(banner, diagnostic);
     assert(banners == 1 && diagnostics == 1);
     terminal(0, 5, AZ_ANALYSIS_CANCELLED, AZ_STALE);
@@ -119,14 +128,38 @@ static void reused_analysis_notices(void) {
     assert(banners == before_banners && diagnostics == before_diagnostics + 1);
 }
 static void presentation(void) {
-    struct {
-        int result;
-        const char *text;
+    const struct {
+        uint32_t components;
+        const char *start, *ready;
     } cases[] = {
-        {AZ_OK, "ready"}, {AZ_NOT_FOUND, "ready"}, {AZ_UNSUPPORTED, "Unsupported"},
-        {AZ_STALE, "changed"}, {AZ_FAILED, "failed"}};
-    for (unsigned i = 0; i < sizeof cases / sizeof *cases; ++i)
-        assert(strstr(analysis_result_message(cases[i].result), cases[i].text));
+        {AZ_ANALYSIS_VOCALS, "Deck 1: Extracting vocals", "Deck 1: Vocals ready"},
+        {AZ_DATA_PHRASES, "Deck 1: Extracting phrases", "Deck 1: Phrases ready"},
+        {AZ_DATA_PHRASES | AZ_ANALYSIS_VOCALS, "Deck 1: Extracting phrases and vocals",
+         "Deck 1: Phrases and vocals ready"}
+    };
+    unsigned before = banners;
+    for (unsigned i = 0; i < sizeof cases / sizeof *cases; ++i) {
+        terminal(0, 10 + i, AZ_ANALYSIS_RUNNING, AZ_PENDING);
+        analysis_host_notices(banner, diagnostic);
+        assert(banners == before); /* Still checking saved analysis. */
+        extractions[0] = cases[i].components;
+        analysis_host_notices(banner, diagnostic);
+        analysis_host_notices(banner, diagnostic);
+        assert(banners == before + 1 && !strcmp(last_banner, cases[i].start));
+        terminal(0, 10 + i, AZ_ANALYSIS_SAVED, AZ_PENDING);
+        analysis_host_notices(banner, diagnostic);
+        assert(banners == before + 1);
+        terminal(0, 10 + i, AZ_ANALYSIS_COMPLETE, AZ_OK);
+        observations[0].completed_components = AZ_DATA_PHRASES | AZ_ANALYSIS_VOCALS;
+        extractions[0] = cases[i].components;
+        analysis_host_notices(banner, diagnostic);
+        analysis_host_notices(banner, diagnostic);
+        assert(banners == before + 2 && !strcmp(last_banner, cases[i].ready));
+        before += 2;
+    }
+    terminal(0, 13, AZ_ANALYSIS_COMPLETE, AZ_OK); /* Linked existing data only. */
+    analysis_host_notices(banner, diagnostic);
+    assert(banners == before);
 }
 int main(void) {
     startup_and_retirement();

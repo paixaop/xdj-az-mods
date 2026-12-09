@@ -269,9 +269,18 @@ static void display_masked(const char *path) {
     for (unsigned i = 0; i < sa_u32(masked + at + 20); ++i) masked[at + 24 + i] ^= VD_KEY[i % 19];
     analysis_write(path, masked, size);
     display_read(AZ_OK, 22);
+    analysis_source_input job = {0};
+    const uint32_t both = AZ_DATA_PHRASES | AZ_ANALYSIS_VOCALS;
+    if (fixture_native_phrases) {
+        assert(acquire_loaded(0, both, 0, 44, &job) == ANALYSIS_SOURCE_COMPLETE);
+    } else {
+        assert(acquire_loaded(0, both, 0, 44, &job) == AZ_OK && job.needed == AZ_DATA_PHRASES);
+        analysis_source_release(&job);
+    }
     masked[at + 24] = (uint8_t) (5 ^ VD_KEY[0]);
     analysis_write(path, masked, size);
     display_read(AZ_FAILED, 0);
+    assert(acquire_loaded(0, both, 0, 44, &job) == AZ_FAILED);
     analysis_write(path, bytes, size);
     free(masked);
     free(bytes);
@@ -1246,6 +1255,14 @@ int main(void) {
     az_vocal_interval intervals[4];
     assert(analysis_vocal_intervals(owner_at(0), &ref, &vocals, intervals, 4) == AZ_NOT_FOUND);
     display_read(AZ_NOT_FOUND, 0);
+    fixture_native_phrases = 0;
+    fixture_grid_count = 0;
+    assert(acquire_loaded(0, AZ_ANALYSIS_VOCALS, 0, 44, &job) == AZ_OK);
+    assert(job.needed == AZ_ANALYSIS_VOCALS && !job.beats && !job.beat_count);
+    analysis_source_release(&job);
+    assert(acquire_loaded(0, AZ_DATA_PHRASES, 0, 44, &job) == AZ_BUSY);
+    fixture_grid_count = 2;
+    fixture_native_phrases = 1;
     assert(acquire_loaded(0, AZ_DATA_PHRASES | AZ_ANALYSIS_VOCALS, 0, 44, &job) == AZ_OK);
     assert(job.needed == AZ_ANALYSIS_VOCALS);
     uint8_t pvdi[46] = {0};
@@ -1320,9 +1337,10 @@ int main(void) {
     assert(acquire_loaded(0, AZ_DATA_PHRASES | AZ_ANALYSIS_VOCALS, 0, 44, &job) == AZ_OK);
     assert(publish_result(0, &job, &vocal_result) == AZ_OK);
     /* Existing PVDI is preserved when phrases and the DAT are absent. */
-    uint64_t before_vocals = st_disk_sig(vocals_path);
     assert(!unlink(saved_dat) && !unlink(saved_ext));
     fixture_native_phrases = 0;
+    display_masked(vocals_path);
+    uint64_t before_vocals = st_disk_sig(vocals_path);
     assert(acquire_loaded(0, AZ_DATA_PHRASES | AZ_ANALYSIS_VOCALS, 0, 44, &job) == AZ_OK && job.needed == AZ_DATA_PHRASES);
     az_analysis_phrase_v1 typed_phrase = {.start_beat = 1, .kind = 1};
     az_analysis_result_v1 phrase_result = {.size = sizeof phrase_result, .version = AZ_DATA_VERSION, .source_rate = 44100, .source_frames = 44100, .phrases = {.mood = 1, .end_beat = 2, .count = 1, .entries = &typed_phrase}};

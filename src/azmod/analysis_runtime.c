@@ -31,6 +31,7 @@ struct ar_job {
 };
 struct ar_load {
     uint64_t epoch, attempted, order;
+    uint32_t extraction;
     int loaded;
     az_track_ref track;
     az_analysis_status_v1 status;
@@ -181,12 +182,25 @@ static int ar_cancelled(void *user) {
     if (clock_gettime(CLOCK_MONOTONIC, &now)) return 1;
     return now.tv_sec - job->started.tv_sec >= 600;
 }
+/* The worker owns the input. Only expose its selection to the matching load,
+ * even if a settings change replaces the job during source acquisition. */
+static void ar_extraction(const struct ar_job *job, uint32_t components) {
+    if (job->owner.kind != AZ_ANALYSIS_OWNER_CORE) return;
+    pthread_mutex_lock(&ar.mutex);
+    struct ar_load *deck = &ar.decks[job->request.deck];
+    if (deck->status.request_id == job->status.request_id) deck->extraction = components;
+    pthread_mutex_unlock(&ar.mutex);
+}
 static int ar_engine(struct ar_job *job, const analysis_source_input *input, char error[160]) {
     if (ar_cancelled(job)) return AZ_STALE;
     ta_execution execution = {(ta_stage_mode) job->request.stage_mode,
                               job->request.phrase_threads, job->request.vocal_threads};
+    if (job->owner.kind == AZ_ANALYSIS_OWNER_CORE &&
+        ta_execution_environment(input->needed, &execution, error, 160)) return AZ_INVALID;
     ta_request request = {.audio_path = input->audio_path, .assets_path = ar.assets, .beats = input->beats, .beat_count = input->beat_count, .needed = input->needed, .bpm = input->bpm, .execution = &execution, .cancelled = ar_cancelled, .user = job};
+    ar_extraction(job, input->needed);
     int rc = ta_analyze(&request, &job->result, error, 160);
+    ar_extraction(job, 0);
     if (rc == TA_CANCELLED) return AZ_STALE;
     if (rc == TA_LIMIT) return AZ_LIMIT;
     return rc == TA_OK ? AZ_OK : AZ_FAILED;
@@ -228,33 +242,24 @@ static void ar_finish(struct ar_job *job, int rc) {
     if (!job->status.diagnostic[0] && !completed)
         snprintf(job->status.diagnostic, sizeof job->status.diagnostic, "analysis result %d", rc);
 }
+static uint32_t ar_generated(const struct ar_job *job) {
+    const az_analysis_result_v1 *result = ta_result_view(job->result);
+    if (!result) return 0;
+    return (result->phrases.count ? AZ_DATA_PHRASES : 0) |
+           (result->vocals.count ? AZ_ANALYSIS_VOCALS : 0);
+}
 static void ar_publish_status(const struct ar_job *job) {
     if (!job->automatic) return;
     struct ar_load *deck = &ar.decks[job->request.deck];
-    if (deck->loaded && deck->epoch == job->request.load_epoch) deck->status = job->status;
+    if (!deck->loaded || deck->epoch != job->request.load_epoch) return;
+    deck->status = job->status;
+    deck->extraction = job->status.state == AZ_ANALYSIS_COMPLETE ? ar_generated(job) : 0;
 }
 static void ar_finish_automatic(struct ar_job *job) {
     struct ar_load *deck = &ar.decks[job->request.deck];
     if (deck->epoch != job->request.load_epoch) return;
     ar_publish_status(job);
     if (ar_retryable(job->status.result) && !atomic_load(&job->cancelled)) deck->attempted = 0;
-}
-static void ar_configuration_failure(struct ar_load *load, unsigned deck, const char *error) {
-    load->status = (az_analysis_status_v1) {.size = sizeof load->status,
-                                            .version = AZ_DATA_VERSION,
-                                            .request_id = ++ar.serial,
-                                            .state = AZ_ANALYSIS_FAILED,
-                                            .result = AZ_INVALID,
-                                            .deck = deck,
-                                            .load_epoch = load->epoch,
-                                            .track = load->track};
-    snprintf(load->status.diagnostic, sizeof load->status.diagnostic, "%s", error);
-}
-static uint32_t ar_generated(const struct ar_job *job) {
-    const az_analysis_result_v1 *result = ta_result_view(job->result);
-    if (!result) return 0;
-    return (result->phrases.count ? AZ_DATA_PHRASES : 0) |
-           (result->vocals.count ? AZ_ANALYSIS_VOCALS : 0);
 }
 static void ar_completed_event(const struct ar_job *job) {
     if (job->status.state != AZ_ANALYSIS_COMPLETE || !analysis_owner_current(job->owner)) return;
@@ -282,18 +287,13 @@ static void ar_prepare_automatic(unsigned deck) {
     struct ar_job *job = &ar.jobs[ANALYSIS_PUBLIC_SLOTS + deck];
     if (job->status.request_id || !load->loaded || !load->epoch || load->attempted == load->epoch) return;
     if (!components || ar.serial == UINT64_MAX) return;
-    ta_execution execution;
-    char error[160];
-    int rc = ta_execution_environment(components, &execution, error, sizeof error);
     load->attempted = load->epoch;
-    if (rc) {
-        ar_configuration_failure(load, deck, error);
-        return;
-    }
-    az_analysis_request_v1 r = {.size = sizeof r, .version = AZ_ANALYSIS_REQUEST_VERSION, .source_kind = AZ_ANALYSIS_DECK, .components = components, .track = load->track, .load_epoch = load->epoch, .deck = deck, .stage_mode = (uint32_t) execution.mode, .phrase_threads = execution.phrase_threads, .vocal_threads = execution.vocal_threads};
+    az_analysis_request_v1 r = {.size = sizeof r, .version = AZ_ANALYSIS_REQUEST_VERSION,
+                                .source_kind = AZ_ANALYSIS_DECK, .components = components,
+                                .track = load->track, .load_epoch = load->epoch, .deck = deck};
     ar_admit(job, ar.automatic_owner, &r);
     job->automatic = 1;
-    load->status = job->status;
+    ar_publish_status(job);
 }
 static struct ar_job *ar_next(void) {
     for (unsigned deck = 0; deck < 4; deck++) ar_prepare_automatic(deck);
@@ -539,6 +539,7 @@ static void ar_clear_load(unsigned deck) {
     struct ar_job *job = &ar.jobs[ANALYSIS_PUBLIC_SLOTS + deck];
     if (job->status.request_id) ar_revoke(job, 1);
     load->status = (az_analysis_status_v1) {.deck = deck};
+    load->extraction = 0;
 }
 void analysis_runtime_components(uint32_t components) {
     components &= AZ_DATA_PHRASES | AZ_ANALYSIS_VOCALS;
@@ -572,14 +573,18 @@ void analysis_runtime_load(unsigned deck, uint64_t order, uint64_t epoch, int lo
     ar_signal();
     pthread_mutex_unlock(&ar.mutex);
 }
-int analysis_runtime_deck_status(unsigned deck, az_analysis_status_v1 *out) {
+int analysis_runtime_deck_progress(unsigned deck, az_analysis_status_v1 *out, uint32_t *extraction) {
     if (deck >= 4 || !out || out->size < sizeof *out) return AZ_INVALID;
     if (pthread_mutex_trylock(&ar.mutex)) return AZ_BUSY;
     *out = ar.decks[deck].status;
+    if (extraction) *extraction = ar.decks[deck].extraction;
     out->size = sizeof *out;
     out->version = AZ_DATA_VERSION;
     pthread_mutex_unlock(&ar.mutex);
     return AZ_OK;
+}
+int analysis_runtime_deck_status(unsigned deck, az_analysis_status_v1 *out) {
+    return analysis_runtime_deck_progress(deck, out, NULL);
 }
 
 void analysis_runtime_wake(void) {

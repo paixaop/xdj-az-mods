@@ -12,6 +12,7 @@
 #include <string.h>
 #include <time.h>
 void analysis_fixture_fail_thread_start(void);
+extern atomic_int analysis_fixture_child_gate;
 static const char *audio;
 static atomic_int clock_offset, jump_at_acquire, blocked_deck, needed_override;
 /* Controlled monotonic passage for the real coordinator deadline wait. */
@@ -47,7 +48,7 @@ int analysis_source_acquire(az_analysis_owner owner, const analysis_source_reque
     *input = (analysis_source_input) {.lease = 1, .owner = owner, .needed = request->components, .deck = (unsigned) request->deck, .load_epoch = request->load, .track = request->track};
     if (atomic_load(&needed_override)) input->needed &= (unsigned) atomic_load(&needed_override);
     snprintf(input->audio_path, sizeof input->audio_path, "%s", audio);
-    if (atomic_load(&with_grid) && (request->components & AZ_DATA_PHRASES)) {
+    if (atomic_load(&with_grid) && (input->needed & AZ_DATA_PHRASES)) {
         input->beat_count = 26;
         input->bpm = 120;
         input->beats = calloc(input->beat_count, sizeof *input->beats);
@@ -584,6 +585,78 @@ static void extraction_settings(void) {
     atomic_store(&with_grid, 0);
     puts("Independent extraction: vocals, phrases, neither and explicit SDK work passed");
 }
+static az_analysis_status_v1 check_extraction(uint32_t missing) {
+    az_analysis_status_v1 status = {.size = sizeof status};
+    int saw_child = 0;
+    for (int attempt = 0; attempt < 20000; ++attempt) {
+        int child_waiting = atomic_load(&analysis_fixture_child_gate) == 2;
+        uint32_t extraction = 0;
+        int rc = analysis_runtime_deck_progress(0, &status, &extraction);
+        assert(rc == AZ_OK || rc == AZ_BUSY);
+        if (rc == AZ_OK && status.state == AZ_ANALYSIS_RUNNING && extraction)
+            assert(extraction == missing);
+        if (rc == AZ_OK && child_waiting) {
+            assert(missing && status.state == AZ_ANALYSIS_RUNNING && !status.completed_components);
+            assert(extraction == missing);
+            saw_child = 1;
+            atomic_store(&analysis_fixture_child_gate, 0);
+        }
+        if (rc == AZ_OK && status.state >= AZ_ANALYSIS_COMPLETE) {
+            /* The 12-second vocal fixture fits in one inference group. */
+            if (missing & AZ_DATA_PHRASES) assert(saw_child);
+            assert(extraction == missing);
+            atomic_store(&analysis_fixture_child_gate, 0);
+            return status;
+        }
+        pause_ms();
+    }
+    abort();
+}
+static void automatic_missing_components(void) {
+    const uint32_t both = AZ_DATA_PHRASES | AZ_ANALYSIS_VOCALS;
+    const struct {
+        uint32_t missing;
+        const char *unused_override;
+    } cases[] = {
+        {AZ_ANALYSIS_VOCALS, "TRACK_ANALYSIS_PHRASE_THREADS"},
+        {AZ_DATA_PHRASES, "TRACK_ANALYSIS_PVDI_THREADS"},
+        {both, NULL},
+        {0, "TRACK_ANALYSIS_STAGE_MODE"}
+    };
+    scope_unload_all();
+    analysis_runtime_components(both);
+    az_analysis_owner core = analysis_owner_core_begin();
+    analysis_runtime_enable(core, 1);
+    struct analysis_listener listener = {0};
+    assert(analysis_events_listen(&listener, completion_noop, NULL) == AZ_OK);
+    atomic_store(&with_grid, 1);
+    for (unsigned i = 0; i < sizeof cases / sizeof *cases; ++i) {
+        uint32_t missing = cases[i].missing;
+        const char *unused = cases[i].unused_override;
+        /* Configuring a stage that will not run must not reject this load. */
+        if (unused) assert(!setenv(unused, "invalid", 1));
+        atomic_store(&needed_override, missing);
+        atomic_store(&acquire_result, missing ? AZ_OK : ANALYSIS_SOURCE_COMPLETE);
+        int before = atomic_load(&publications);
+        atomic_store(&analysis_fixture_child_gate, 1);
+        analysis_runtime_load(0, ++scope_order, 900 + i, 1, NULL);
+        az_analysis_status_v1 status = check_extraction(missing);
+        assert(status.state == AZ_ANALYSIS_COMPLETE && status.completed_components == both);
+        assert(status.result == (missing ? AZ_OK : AZ_NOT_FOUND));
+        assert(atomic_load(&publications) == before + !!missing);
+        az_analysis_complete_v1 event;
+        assert(analysis_events_take(&listener, &event) == AZ_OK);
+        assert(event.request_id == status.request_id && event.available_components == both);
+        assert(event.generated_components == missing);
+        if (unused) assert(!unsetenv(unused));
+    }
+    scope_unload_all();
+    analysis_runtime_enable(core, 0);
+    analysis_owner_core_retire();
+    atomic_store(&acquire_result, AZ_OK);
+    atomic_store(&with_grid, 0);
+    puts("Automatic extraction generated exactly the missing components and skipped complete tracks");
+}
 int main(int argc, char **argv) {
     assert(argc == 3 || argc == 4);
     audio = argv[1];
@@ -613,6 +686,7 @@ int main(int argc, char **argv) {
     automatic_operation();
     scope_cases(NULL);
     extraction_settings();
+    automatic_missing_components();
     analysis_runtime_shutdown();
     assert(atomic_load(&releases) <= atomic_load(&acquisitions));
     puts("Core runtime computation, copied results, owner retirement, capacity and link outcomes passed");
