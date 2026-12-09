@@ -5,13 +5,13 @@
 #include <stdio.h>
 
 /* Presentation consumes a copied observation and never advances analysis. */
-static inline const char *analysis_result_message(int result) {
-    switch (result) {
-    case AZ_OK: return "Track analysis ready";
-    case AZ_NOT_FOUND: return "Phrases and vocals ready";
-    case AZ_UNSUPPORTED: return "Unsupported audio or media source";
-    case AZ_STALE: return "Source changed or analysis cancelled";
-    default: return "Analysis failed; see core log";
+static inline const char *analysis_extraction_message(uint32_t components, int ready) {
+    switch (components) {
+    case AZ_DATA_PHRASES: return ready ? "Phrases ready" : "Extracting phrases";
+    case AZ_ANALYSIS_VOCALS: return ready ? "Vocals ready" : "Extracting vocals";
+    case AZ_DATA_PHRASES | AZ_ANALYSIS_VOCALS:
+        return ready ? "Phrases and vocals ready" : "Extracting phrases and vocals";
+    default: return NULL;
     }
 }
 #endif

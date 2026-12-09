@@ -3,6 +3,7 @@
 #ifndef SDK_ANALYSIS_WRITE_H
 #define SDK_ANALYSIS_WRITE_H
 #include "../common/azanalysis_policy.h"
+#include "vd_anlz.h"
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -49,20 +50,26 @@ static inline int sa_phrase_count(const uint8_t *tag, size_t header, size_t leng
     unsigned count = sa_u16(tag + 16);
     return count <= AZ_ANALYSIS_POLICY_MAXIMUM_PHRASE_COUNT && count <= (length - header) / 24 ? (int) count : -1;
 }
-static inline int sa_vocal_scores_valid(const uint8_t *scores, uint32_t count) {
-    for (uint32_t i = 0; i < count; ++i)
-        if (scores[i] > 4) return 0;
+/* Check exported PVDI without modifying the bytes that publication preserves. */
+static inline int sa_vocal_scores_valid(const uint8_t *tag, uint32_t count) {
+    int masked = tag[12] & 0x80;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint8_t score = tag[VD_HDR + i];
+        if (masked) score ^= VD_KEY[i % sizeof VD_KEY];
+        if (score > VD_MAX_LEVEL) return 0;
+    }
     return 1;
 }
 static inline int sa_vocal_header_valid(const uint8_t *tag, size_t header, size_t length) {
-    return header == 24 && length >= 24 && sa_u16(tag + 18) == 1 && sa_u32(tag + 12) &&
-           sa_u16(tag + 16) && sa_u32(tag + 12) <= sa_u16(tag + 16);
+    if (header != VD_HDR || length < VD_HDR || sa_u16(tag + 18) != 1) return 0;
+    uint32_t hop = sa_u32(tag + 12) & 0x7fffffffu;
+    return hop && hop <= sa_u16(tag + 16);
 }
 static inline int sa_vocal_count(const uint8_t *tag, size_t header, size_t length) {
     if (!sa_vocal_header_valid(tag, header, length)) return -1;
     uint32_t count = sa_u32(tag + 20);
     if (count > 262144 || count != length - header) return -1;
-    return sa_vocal_scores_valid(tag + header, count) ? (int) count : -1;
+    return sa_vocal_scores_valid(tag, count) ? (int) count : -1;
 }
 static inline int sa_supported_tag(const char *tag) {
     return tag && (!memcmp(tag, "PQTZ", 4) || !memcmp(tag, "PSSI", 4) ||

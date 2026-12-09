@@ -851,7 +851,7 @@ static void infer_scratch_release(ta_context *c, const Model *m, Scratch *scratc
     }
 }
 
-static float *model_infer(ta_context *c, const Model *m, const float *features, int count)
+static float *model_infer(ta_context *c, const Model *m, const float *features, int count, unsigned *workers)
 {
     int hop = (int)m->frontend[TA_VOCAL_INFERENCE_HOP];
     int window = (int)m->frontend[TA_VOCAL_INFERENCE_WINDOW];
@@ -860,6 +860,7 @@ static float *model_infer(ta_context *c, const Model *m, const float *features, 
     unsigned groups = (unsigned)((windows + WINDOW_BATCH - 1) / WINDOW_BATCH);
     unsigned threads = c->execution.vocal_threads ? c->execution.vocal_threads : 1;
     if (threads > groups) threads = groups;
+    *workers = threads;
     inference_job job = { .model = m, .features = features, .count = count, .probabilities = probabilities };
     /* Allocate private scratch before launching, as in the original worker. */
     for (unsigned i = 0; i < threads; i++)
@@ -1588,7 +1589,7 @@ static az_analysis_vocal_map_v1 vocals_result(ta_context *c, const Model *model,
     }
     return result;
 }
-static void vocals_profile(ta_context *c, struct timespec started, struct timespec decoded, struct timespec extracted, struct timespec inferred, struct rusage initial, uint64_t frames, unsigned rate, int count)
+static void vocals_profile(unsigned threads, struct timespec started, struct timespec decoded, struct timespec extracted, struct timespec inferred, struct rusage initial, uint64_t frames, unsigned rate, int count)
 {
     struct rusage usage = { 0 };
     getrusage(RUSAGE_SELF, &usage);
@@ -1596,8 +1597,6 @@ static void vocals_profile(ta_context *c, struct timespec started, struct timesp
 #ifdef __APPLE__
     rss /= 1024;
 #endif
-    unsigned threads = c->execution.vocal_threads ? c->execution.vocal_threads : 1;
-    if (threads > (unsigned)(count + 719) / 720) threads = (unsigned)(count + 719) / 720;
     /* In-process resource counters cover the containing process, including
      * unrelated firmware threads. Label them explicitly instead of claiming
      * that they measure only this analysis. Stage elapsed times remain local. */
@@ -1646,7 +1645,8 @@ az_analysis_vocal_map_v1 ta_vocals(ta_context *c)
     frontend_release(c, frontend);
     ta_profile_mark(c, "vocal_features");
     struct timespec extracted = c->profile_previous;
-    float *probabilities = model_infer(c, model, normalized, count);
+    unsigned workers;
+    float *probabilities = model_infer(c, model, normalized, count, &workers);
     ta_profile_mark(c, "vocal_inference");
     struct timespec inferred = c->profile_previous;
     vocals_diagnostics(c, model, normalized, probabilities, count);
@@ -1659,7 +1659,7 @@ az_analysis_vocal_map_v1 ta_vocals(ta_context *c)
     }
     ta_release(c, model->cheb);
     ta_release(c, model);
-    vocals_profile(c, started, decoded, extracted, inferred, initial, frames, rate, count);
+    vocals_profile(workers, started, decoded, extracted, inferred, initial, frames, rate, count);
     return result;
 }
 #undef MIN

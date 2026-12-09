@@ -29,7 +29,7 @@ static inline int sv_tag(const uint8_t *p, size_t n, az_vocal_snapshot_v1 *v) {
     if (sa_u16(p + 12) != 0 || sa_u16(p + 18) != 1) return AZ_UNSUPPORTED;
     uint32_t hop = sa_u16(p + 14), rate = sa_u16(p + 16), count = sa_u32(p + 20);
     if (!sv_timeline_shape(hop, rate, count, n)) return AZ_FAILED;
-    if (!sa_vocal_scores_valid(p + 24, count)) return AZ_FAILED;
+    if (!sa_vocal_scores_valid(p, count)) return AZ_FAILED;
     v->frame_count = count;
     v->hop_samples = hop;
     v->sample_rate = rate;

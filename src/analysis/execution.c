@@ -12,9 +12,14 @@ static unsigned thread_count(const char *value)
 {
     return value && value[0] >= '1' && value[0] <= '3' && !value[1] ? (unsigned)(value[0] - '0') : 0;
 }
-static bool concurrent_mode(const char *mode, bool phrases, bool vocals)
+static ta_execution default_execution(const char *mode, bool phrases, bool vocals)
 {
-    return phrases && vocals && (!mode || !strcmp(mode, "concurrent"));
+    if (mode && !strcmp(mode, "sequential"))
+        return (ta_execution){TA_STAGES_SEQUENTIAL, 1, 1};
+    if (phrases && vocals)
+        return (ta_execution){TA_STAGES_CONCURRENT, 1, 2};
+    /* A lone stage can use the entire worker budget internally. */
+    return (ta_execution){TA_STAGES_SEQUENTIAL, phrases ? 3 : 1, vocals ? 3 : 1};
 }
 static bool invalid_override(bool needed, const char *value, unsigned *threads)
 {
@@ -31,12 +36,7 @@ int ta_execution_environment(uint32_t needed, ta_execution *out, char *error, si
     if (invalid_mode(mode))
         return configuration_error(error, size, "invalidStageMode");
     bool phrases = (needed & AZ_DATA_PHRASES) != 0, vocals = (needed & AZ_ANALYSIS_VOCALS) != 0;
-    *out = (ta_execution){ .mode = concurrent_mode(mode, phrases, vocals)
-                                       ? TA_STAGES_CONCURRENT
-                                       : TA_STAGES_SEQUENTIAL,
-                           .phrase_threads = 1,
-                           .vocal_threads = 1 };
-    if (out->mode == TA_STAGES_CONCURRENT) out->vocal_threads = 2;
+    *out = default_execution(mode, phrases, vocals);
     const char *phrase = getenv("TRACK_ANALYSIS_PHRASE_THREADS"),
                *vocal = getenv("TRACK_ANALYSIS_PVDI_THREADS");
     if (invalid_override(phrases, phrase, &out->phrase_threads))
